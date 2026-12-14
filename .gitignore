@@ -14,3 +14,6 @@ Thumbs.db
 # Local
 .envrc
 .direnv
+
+# Phase 0 spike state (keys, known_hosts)
+spike/.state/

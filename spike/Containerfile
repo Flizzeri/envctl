@@ -1,0 +1,32 @@
+# Phase 0 spike: workspace image. See README.md.
+# Falls back to ubuntu:24.04 only if 26.04 cannot be pulled (record it in RESULTS.md):
+#   podman build --build-arg UBUNTU_TAG=24.04 ...
+ARG UBUNTU_TAG=26.04
+FROM docker.io/library/ubuntu:${UBUNTU_TAG}
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      openssh-server ca-certificates curl git python3 iproute2 dnsutils procps \
+ && rm -rf /var/lib/apt/lists/* \
+ # Host keys come from up.sh (podman secret), never from the image.
+ && rm -f /etc/ssh/ssh_host_* \
+ && mkdir -p /run/sshd /etc/ssh/authorized_keys /etc/claude-code
+
+# Ubuntu 24.04+ ships a "ubuntu" user at uid 1000; make room for "agent".
+# Password field "*" (not "!") so sshd accepts the account for key auth
+# while no password can ever match. No sudo is installed.
+RUN (userdel -r ubuntu 2>/dev/null || true) \
+ && useradd --uid 1000 --user-group --create-home --home-dir /home/agent --shell /bin/bash agent \
+ && usermod -p '*' agent \
+ && install -d -o agent -g agent -m 0700 /home/agent/.claude
+
+COPY --chown=root:root --chmod=0444 CLAUDE.md /etc/claude-code/CLAUDE.md
+
+ENV HTTPS_PROXY=http://envctl-spike-proxy:8888 \
+    HTTP_PROXY=http://envctl-spike-proxy:8888 \
+    NO_PROXY=localhost,127.0.0.1
+
+WORKDIR /work
+# up.sh mounts a rendered sshd_config drop-in at /etc/ssh/sshd_config.d/00-spike.conf.
+CMD ["sleep", "infinity"]
