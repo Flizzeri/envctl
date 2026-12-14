@@ -1,0 +1,25 @@
+//! Parsing of envctl environment files. See `docs/configuration.md`.
+
+mod error;
+mod model;
+mod parse;
+
+pub use error::{ConfigError, ConfigErrors, Position};
+pub use model::{
+    Access, AllowEntry, ContainerPath, Engine, EnvVarName, Environment, HostPath, Kex, Mount, Name,
+    Network, Ssh, Toolchain, ValueError,
+};
+
+/// The schema version this envctl reads.
+pub const SCHEMA_VERSION: u32 = 1;
+/// Largest accepted file, in bytes (64 KiB).
+pub const MAX_INPUT_BYTES: usize = 64 * 1024;
+pub const MAX_MOUNTS: usize = 256;
+pub const MAX_TOOLCHAINS: usize = 64;
+pub const MAX_ALLOW_ENTRIES: usize = 1024;
+
+/// Parse an environment file into a typed [`Environment`], or report every
+/// error found. Never touches the filesystem.
+pub fn parse(input: &str) -> Result<Environment, ConfigErrors> {
+    parse::parse(input)
+}
