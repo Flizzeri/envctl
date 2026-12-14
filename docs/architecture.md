@@ -25,9 +25,10 @@ does not try to work around it.
 
 ## Approach
 
-- **Claude Code runs in a container.** Every tool, hook and MCP server runs
+- **Claude Code runs in a container.** Its tools, hooks and MCP servers run
   inside the boundary. The desktop app connects to it with its built-in SSH
-  remote sessions.
+  remote sessions. The app's own host-side tools are the exception; see
+  [Open questions](#open-questions).
 - **No port is opened.** The SSH host entry's `ProxyCommand` runs
   `<engine> exec -i <container> sshd -i`, so sshd serves one connection over
   a pipe and nothing listens, on the host or in the container.
@@ -136,9 +137,12 @@ interruption), **restart** (mounts: the container is recreated), **rebuild**
 ### What it does not defend
 
 Exfiltration through allowed hosts; the Claude sign-in, which the desktop
-app passes to the container; files written to `rw` mounts that you later run
-on the host; kernel or container runtime escapes (reduced by rootless Podman
-and optional gVisor).
+app passes to the container as an environment variable of the CLI, together
+with the user's email and account identifiers, all readable by the agent;
+files written to `rw` mounts that you later run on the host; kernel or
+container runtime escapes (reduced by rootless Podman and optional gVisor;
+on macOS, envctl's own Podman machine mounts only the environments' host
+paths, so an escape into the VM does not reach the whole home folder).
 
 ## Configuration
 
@@ -215,9 +219,16 @@ not before.
   in the working tree can still be read from `.git` if a secret was ever
   committed. At minimum validation should warn, and the managed
   instructions and the docs should say so.
-- **The desktop app's SSH remote.** The design relies on it working through
-  a `ProxyCommand` and installing its helper inside the container. Phase 0
-  exists to confirm this before anything else is built.
+- **Host tools across the desktop bridge.** Phase 0 confirmed that the
+  desktop app connects through the `ProxyCommand` pipe and runs Claude Code
+  inside the container ([spike results](../spike/RESULTS.md)). But the
+  session is also offered the app's own tools, which act on the host:
+  the user's Chrome, the Terminal panel, starting sessions, settings,
+  permission mode, scheduled tasks, artifacts and connectors. They are
+  reached through a bridge socket owned by the agent's user. Until it is
+  known what a process in the workspace can reach through that socket,
+  "every tool runs inside the boundary" does not hold for these, and
+  envctl has to remove them, document them, or both.
 
 ## Considered, not planned
 
