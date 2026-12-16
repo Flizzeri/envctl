@@ -35,6 +35,7 @@ COPY --chown=root:root --chmod=0644 managed-settings.json /etc/claude-code/manag
 COPY --chown=root:root --chmod=0644 managed-mcp.json /etc/claude-code/managed-mcp.json
 COPY --chown=root:root --chmod=0755 envctl-run /usr/local/bin/envctl-run
 COPY --chown=root:root --chmod=0755 envctl-mcp-gate /usr/local/libexec/envctl-mcp-gate
+COPY --chown=root:root --chmod=0755 envctl-own-file /usr/local/libexec/envctl-own-file
 COPY --chown=root:root --chmod=0755 envctl-sshd envctl-runner /usr/local/sbin/
 COPY --chown=root:root --chmod=0644 envctl-umask.sh /etc/profile.d/envctl-umask.sh
 # sshd resets the umask to 022 for its sessions, and bash started by sshd reads ~/.bashrc

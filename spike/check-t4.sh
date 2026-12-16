@@ -52,7 +52,7 @@ missing = [n for n in names if "mcp__%s__*" % n not in deny]
 if missing: problems.append("missing deny rules: " + " ".join(missing))
 for n in ("ccd_turn", "ccd_view", "ccd_settings", "envctl-canary"):
     if any(r.startswith("mcp__%s" % n) for r in deny): problems.append("%s is denied" % n)
-want_hooks = {"PreToolUse": [{"matcher": "mcp__.*", "hooks": [{"type": "command", "command": "/usr/local/libexec/envctl-mcp-gate"}]}]}
+want_hooks = {"PreToolUse": [{"matcher": "mcp__.*", "hooks": [{"type": "command", "command": "/usr/local/libexec/envctl-mcp-gate"}]}], "PostToolUse": [{"matcher": "Edit|MultiEdit|Write|NotebookEdit", "hooks": [{"type": "command", "command": "/usr/local/libexec/envctl-own-file"}]}]}
 if d.get("hooks") != want_hooks: problems.append("gate hook")
 if d.get("allowedMcpServers") != [{"serverName": "envctl-canary"}]: problems.append("allowedMcpServers")
 if d.get("enableAllProjectMcpServers") is not True: problems.append("enableAllProjectMcpServers")

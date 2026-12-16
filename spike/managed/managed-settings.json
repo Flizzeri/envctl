@@ -78,6 +78,17 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|MultiEdit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/libexec/envctl-own-file"
+          }
+        ]
+      }
     ]
   },
   "enableAllProjectMcpServers": true

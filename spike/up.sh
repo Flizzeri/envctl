@@ -191,6 +191,9 @@ done
 # The canary's log: root creates it, because /tmp is sticky (fs.protected_regular).
 "$PODMAN" exec -u root "$WS" sh -c 'touch /tmp/envctl-t5-fsmonitor.log && chmod 0666 /tmp/envctl-t5-fsmonitor.log'
 
+# T6: the log of the ownership hook, created the same way (it runs as agent).
+"$PODMAN" exec -u root "$WS" sh -c 'touch /tmp/envctl-own.log && chmod 0666 /tmp/envctl-own.log'
+
 # /repo: a volume, so its owners are real. Created by agent; left alone if it has a repository.
 "$PODMAN" exec -u root "$WS" chown agent:agent /repo
 # Root has CHOWN but not FOWNER, so once agent owns /repo only agent can chmod it.

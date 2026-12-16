@@ -1,0 +1,162 @@
+#!/usr/bin/python3 -I
+"""envctl-own-file: Phase 0 spike (T6). Managed PostToolUse hook for Edit, Write, NotebookEdit.
+
+Runs as agent, through envctl-run like any hook. Claude Code's file tools run as claude and
+replace the file, so it ends up claude's and agent cannot chmod it. This copies the file
+over itself as agent (same bytes, mode and times), which makes agent its owner. It acts only
+on a regular file owned by claude, with one link, inside a writable workspace mount, reached
+without following any symlink. Always exits 0 and prints nothing to stdout: a refusal never
+blocks the tool call. Each decision is logged, best effort, to /tmp/envctl-own.log.
+"""
+
+import json
+import os
+import secrets
+import select
+import stat
+import sys
+import time
+
+LOG = "/tmp/envctl-own.log"
+CLAUDE_UID = 1001
+MAX_INPUT = 32 << 20
+READ_SECONDS = 5.0
+MOUNTS = ("work", "repo")
+
+
+class Left(Exception):
+    pass
+
+
+def log(path, result):
+    line = "%s own-file uid=%d path=%s result=%s\n" % (
+        time.strftime("%Y-%m-%dT%H:%M:%S%z"), os.getuid(), json.dumps(path, ensure_ascii=False)[:500], result)
+    try:
+        fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.write(fd, line.encode("utf-8", "replace"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def read_input():
+    deadline = time.monotonic() + READ_SECONDS
+    data = b""
+    while True:
+        left = deadline - time.monotonic()
+        ready = select.select([0], [], [], left)[0] if left > 0 else []
+        if not ready:
+            raise Left("timed out reading the hook input")
+        chunk = os.read(0, 1 << 20)
+        if not chunk:
+            return data
+        data += chunk
+        if len(data) > MAX_INPUT:
+            raise Left("hook input larger than %d bytes" % MAX_INPUT)
+
+
+def hook_path(data):
+    try:
+        doc = json.loads(data)
+    except (ValueError, RecursionError):
+        raise Left("input is not valid JSON")
+    tool_input = doc.get("tool_input") if isinstance(doc, dict) else None
+    if not isinstance(tool_input, dict):
+        raise Left("no tool_input object")
+    key = "notebook_path" if doc.get("tool_name") == "NotebookEdit" else "file_path"
+    path = tool_input.get(key)
+    if not isinstance(path, str):
+        raise Left("tool_input.%s is missing or not a string" % key)
+    return path
+
+
+def copy_over(path):
+    if "\0" in path:
+        raise Left("path contains a NUL")
+    if not path.startswith("/") or path == "/" or path.endswith("/"):
+        raise Left("path is not absolute and normalised")
+    parts = path.split("/")[1:]
+    if any(p in ("", ".", "..") for p in parts):
+        raise Left("path is not normalised (empty, . or .. component)")
+    if len(parts) < 2 or parts[0] not in MOUNTS:
+        raise Left("path is not under a writable workspace mount")
+    opened = []
+    tmp = None
+    dirfd = None
+    try:
+        dirfd = os.open("/", os.O_PATH | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
+        opened.append(dirfd)
+        mount_dev = None
+        for i, name in enumerate(parts[:-1]):
+            try:
+                dirfd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=dirfd)
+            except OSError as e:
+                raise Left("cannot open directory %r without following links (%s)" % (name, e.strerror))
+            opened.append(dirfd)
+            if i == 0:
+                mount_dev = os.fstat(dirfd).st_dev
+        name = parts[-1]
+        try:
+            # O_NONBLOCK so a FIFO cannot block the open; it is refused by the checks below.
+            src = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)
+        except OSError as e:
+            raise Left("cannot open the file (%s)" % e.strerror)
+        opened.append(src)
+        st = os.fstat(src)
+        if not stat.S_ISREG(st.st_mode):
+            raise Left("not a regular file")
+        if st.st_uid != CLAUDE_UID:
+            raise Left("owned by uid %d, not %d" % (st.st_uid, CLAUDE_UID))
+        if st.st_nlink != 1:
+            raise Left("has %d links" % st.st_nlink)
+        if st.st_dev != mount_dev:
+            raise Left("on a different filesystem than the mount root")
+
+        tmp = ".%s.envctl-own.%s" % (name, secrets.token_hex(6))
+        try:
+            dst = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dirfd)
+        except OSError as e:
+            tmp = None
+            raise Left("cannot create a temporary file next to it (%s)" % e.strerror)
+        opened.append(dst)
+        while True:
+            chunk = os.read(src, 1 << 20)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            while view:
+                view = view[os.write(dst, view):]
+        os.fchmod(dst, stat.S_IMODE(st.st_mode) & 0o777)
+        os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+        now = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+        if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+            raise Left("the file changed while it was being copied")
+        os.rename(tmp, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+        tmp = None
+        after = os.fstat(dst)
+        return "%d:%d mode %o" % (after.st_uid, after.st_gid, stat.S_IMODE(after.st_mode))
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp, dir_fd=dirfd)
+            except OSError:
+                pass
+        for fd in opened:
+            os.close(fd)
+
+
+def main():
+    path = None
+    try:
+        path = hook_path(read_input())
+        log(path, "owned (now %s)" % copy_over(path))
+    except Left as e:
+        log(path, "left: %s" % e)
+    except Exception as e:
+        log(path, "left: error %r" % e)
+    return 0
+
+
+sys.exit(main())
