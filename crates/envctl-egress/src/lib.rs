@@ -1,0 +1,15 @@
+//! Egress allow-list rules and the checks the proxy applies to requests and
+//! resolved addresses. See `docs/configuration.md` (Network) and
+//! `docs/architecture.md` (Egress). No I/O: no network, no DNS, no files.
+
+mod address;
+mod host;
+mod policy;
+mod refusal;
+mod rule;
+
+pub use address::{check_address, choose_address};
+pub use host::{Host, HostError};
+pub use policy::{Policy, Target};
+pub use refusal::Refusal;
+pub use rule::{PortError, Rule, RuleError};

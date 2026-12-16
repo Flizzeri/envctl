@@ -1,0 +1,15 @@
+[package]
+name = "envctl-egress"
+version = "0.1.0"
+description = "Egress allow-list rules and the address checks of the envctl proxy"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }

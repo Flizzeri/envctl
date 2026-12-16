@@ -151,8 +151,11 @@ A host is a DNS name written in lowercase:
 - no trailing `.`;
 - names under `localhost` or `local` are refused: they name this machine
   or the local network, which the proxy never reaches;
-- names whose last label is all digits are refused, as that is how an
-  IPv4 address is written (`127.0.0.1`, `10.1`).
+- the last label must start with a letter, as every top-level domain
+  does. Names made of digits and dots (`127.0.0.1`, `10.1`) are refused
+  as IP addresses, and so is any other name whose last label starts with
+  a digit (`1.0x7f`, `a.0177`): resolvers read some of these as IPv4
+  addresses in hexadecimal or octal.
 
 Refused, each with a message saying why:
 
