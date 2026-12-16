@@ -591,6 +591,31 @@ and after the copy. So `check-t6.sh` reports `/work` as INFO. The copy is
 checked on the `/repo` volume, where owners are real, as they are on a
 Linux bind mount. On the host every file stays the user's.
 
+### T6 results (16 December 2026)
+
+`check-t6.sh` passes (28 checks, `/work` reported as INFO), and
+`check-t5.sh`, `check-t4.sh`, `check-m2.sh` and the probe still pass.
+Then a new desktop session in `/repo`, with no approval prompts:
+
+| Step | Result |
+|---|---|
+| Write `tools/hello.sh` | Created; listed by `agent` as `1000:1000`, mode 0664 |
+| `chmod +x` and run it, with Bash | Worked: it printed `hello from T6`. Before T6 this `chmod` failed with "Operation not permitted" |
+| Edit `src/hello.txt`, then Edit it back | Both edits worked. The copy keeps the timestamp, so the Edit tool didn't see the file as changed since it read it |
+| `git status` | Only the new `tools/`; `src/hello.txt` back to its committed content |
+
+The helper's log has three entries, one after the Write and one after
+each Edit, each `owned (now 1000:1000 mode 664)`, and no temporary file
+was left behind. The runner served each hook as an ordinary request, as
+`agent`, with status 0.
+
+**What T6 settles for envctl:** files the CLI writes are handed back to
+`agent` by a copy that `agent` makes itself, with no root action on
+paths the agent controls. It works wherever owners are real (volumes,
+and bind mounts on Linux). The macOS mount reports owners
+inconsistently for every user, which is a property of the mount and an
+open question for phase 5.
+
 ## What "fixed" means
 
 The workspace is contained when:
