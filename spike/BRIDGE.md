@@ -542,24 +542,54 @@ runs read only `claude`'s own files or list names, and the server's
   will show the workspace's git changes, read as `agent`. Files the CLI
   writes will be handed back to `agent` by a hook (T6).
 
-## T6: handing files back to `agent` (planned)
+## T6: handing files back to `agent`
 
 T5 showed that files the CLI's Edit and Write tools touch become
 `claude`'s, so `agent` can't `chmod` them (tested on the `/repo` volume
-and the macOS `/work` mount). The design: a managed `PostToolUse` hook on
-Edit, Write and NotebookEdit, which the runner recognises by its exact
-path and handles itself, as root, by giving the file to `agent:agent`.
+and the macOS `/work` mount).
 
-T6 checks, from a desktop session:
+**First design: the runner changes the owner as root.** A managed
+`PostToolUse` hook on Edit, Write and NotebookEdit, recognised by the
+runner, which gave the file to `agent:agent` after strict path checks. It
+passed its checks on the `/repo` volume. On the macOS `/work` mount
+(virtiofs), any `chown`, to `agent` or even back to `claude`, reads back
+as `0:0`: the file became root's, outside the agent's group, so `agent`
+could no longer write it at all. Inside the container `agent` is the
+rootless user itself (container uid 1000 is namespace uid 0); on the host
+the file stays the user's either way.
 
-- After Write and Edit, the file is `agent:agent` and `agent` can `chmod`
-  it. The hook receives the file's final path, after the tool's rename.
-- The runner leaves the file alone, and logs why, when: the last path
-  component is a symlink; a symlinked directory leads outside a writable
-  workspace mount (into `claude`'s home, say); the file has more than one
-  link; it isn't owned by `claude`; it isn't a regular file.
-- A hook that fails, or a runner that refuses, doesn't block the tool
-  call and changes nothing else.
+**Second design: `agent` copies the file over itself.** The same hook
+runs as `agent`, through the runner like any hook. It copies the file to
+a temporary file in the same folder, with the same mode and timestamps,
+and renames it into place. Tested by hand on `/work` and `/repo`: the file
+becomes `1000:1000`, `agent` can `chmod` it, `claude` can still write it
+through the group, and the timestamp is kept, which matters because the
+Edit tool refuses a file it thinks changed since it read it. No root
+action on a path the agent controls is needed: `agent` could do the same
+itself.
+
+`check-t6.sh` checks, before a desktop session:
+
+- An Edit- or Write-shaped input on a `claude`-owned file in `/repo` or
+  `/work` leaves it `agent:agent` with the same content, mode and mtime;
+  `agent` can `chmod` it and `claude` can still append to it.
+- The file is left alone, with a `left:` line logged and no temporary
+  file behind, when: the last path component is a symlink; a symlinked
+  directory is in the path; the path is outside `/work` and `/repo`, has
+  `..`, or is relative; the file has two links, isn't `claude`'s, or isn't
+  a regular file; the input is malformed.
+- Setuid and setgid bits are dropped.
+- The hook exits 0 with no output in every case, so it never blocks a
+  tool call.
+
+**The macOS `/work` mount can't be checked.** Its owners are unreliable
+for every user. Files `agent` created read `0:0` from another process,
+and `agent`'s `chmod` on them failed; `README.md` read `0:0` once and
+`1000:1000` a minute later, when `chmod` worked; a `claude`-made file read
+`1000:1000` from another process in one run and `0:0` in the next, before
+and after the copy. So `check-t6.sh` reports `/work` as INFO. The copy is
+checked on the `/repo` volume, where owners are real, as they are on a
+Linux bind mount. On the host every file stays the user's.
 
 ## What "fixed" means
 

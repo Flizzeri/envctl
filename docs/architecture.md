@@ -70,7 +70,7 @@ HOST (trusted)                              CONTAINERS (untrusted)
 | `envctl` daemon and CLI | host | Turns environment files into running containers: images, networks, proxy, SSH identity. Holds the approval queue and audit log. |
 | Desktop mod | host, local desktop session | Config editor, plan of each change with its cost, approval queue, start, stop, rebuild, and the workspace's git changes. |
 | Workspace container | container | Claude Code and the desktop's helper (installed by the app, run as `claude`), the agent's tools (run as `agent`), the mounts. sshd in inetd mode only. |
-| `envctl-runner` | workspace, as root | Starts every command Claude Code spawns as `agent`, and envctl's own hooks as `envctl-hook`, for `claude` only. Hands files the CLI writes back to `agent`. See [The desktop session](#the-desktop-session). |
+| `envctl-runner` | workspace, as root | Starts every command Claude Code spawns as `agent`, and envctl's own hooks as `envctl-hook`, for `claude` only. See [The desktop session](#the-desktop-session). |
 | Egress proxy | its own container | HTTPS (CONNECT) to allow-listed names only. Refuses IP literals and private, loopback and link-local addresses; dials the address it checked. No TLS interception. |
 | `envctl-request` | workspace | MCP tool through which the agent asks for a toolchain, a package or a host. Requests reach the daemon through `envctl-request-relay`, which the daemon starts with `<engine> exec -i`. |
 
@@ -90,9 +90,9 @@ HOST (trusted)                              CONTAINERS (untrusted)
 5. Egress is enforced by the network; proxy settings inside the container
    are a convenience only.
 6. Nothing the agent runs shares a user with the desktop's helper or with
-   envctl's own hooks. The helper holds the bridge to the host and the
-   Claude sign-in, and the hooks decide which tools the session may call;
-   the agent's processes can't reach either.
+   the envctl hooks that decide which tools the session may call. The
+   helper holds the bridge to the host and the Claude sign-in; the agent's
+   processes can't reach either.
 
 ### Mounts
 
@@ -179,8 +179,10 @@ Seatbelt:
   environment and the caller's standard streams. Exit codes and signals
   pass through. If the runner can't run a command as `agent`, nothing
   runs.
-- **`envctl-hook`** runs envctl's own hooks, such as the MCP gate below.
-  The runner recognises them by their exact root-owned path. A hook run
+- **`envctl-hook`** runs envctl's hooks that make a decision, such as the
+  MCP gate below. The runner recognises them by their exact root-owned
+  path. A hook that only does what `agent` could do itself runs as
+  `agent`. A hook run
   as `agent` could be traced and have its answer changed by a process the
   agent left behind; one run as a third user can't, whatever the host's
   `ptrace_scope`.
@@ -193,7 +195,7 @@ close the rest. Nothing in user or project settings overrides them:
 | `env.CLAUDE_CODE_SHELL_PREFIX` | Every command goes through the runner |
 | A deny rule for each of the app's servers that reaches out (Chrome, terminal, sessions, settings, scheduled tasks, artifacts, connectors, the registry, and others) | The model can't call them; the app stops offering them |
 | A `PreToolUse` gate on every MCP tool that allows only the tools envctl names, each by its full name | Fails closed for anything the deny list doesn't name: connectors named by an ID, new servers, and new tools on a server envctl allows |
-| A `PostToolUse` hook on Edit, Write and NotebookEdit that has the runner give the file to `agent` | Files the CLI writes stay the agent's (see below) |
+| A `PostToolUse` hook on Edit, Write and NotebookEdit that has `agent` copy the file over itself | Files the CLI writes stay the agent's (see below) |
 | `allowManagedMcpServersOnly` and `allowManagedHooksOnly` | The workspace's own config can't add an MCP server or a hook |
 | Deny `Edit` in `claude`'s home, and `Read` on the helper's install, `/proc` and the runner | Claude Code's own file tools run as `claude`, outside the runner |
 | `disableBypassPermissionsMode` | None of the above can be skipped |
@@ -245,18 +247,19 @@ still write it (same group) but not `chmod` it, so a script written with
 Write can't be made executable from Bash. On a Linux host with a
 read-write bind mount, `claude`'s uid also maps to a subordinate uid, so
 the user would find edited files owned by someone else; on macOS the host
-sees them as the user's. An ID-mapped mount can't help, as it can't map
-two users in the container to one on the host. Instead, a managed
-`PostToolUse` hook on those tools reaches the runner, which recognises it
-by its exact path, like the gate, and as root gives the file to
-`agent:agent`. It changes only a regular file that is owned by `claude`,
-has exactly one link, and lies inside a writable workspace mount once
-every symlink is resolved, and it opens the file without following
-symlinks; anything else is left as it is and logged. Otherwise a planted
-symlink or hard link could make it hand one of `claude`'s own files,
-such as the sign-in, to the agent. If the hook fails, the file stays
-`claude`'s and nothing else changes. Spike test T6 checks the hook
-before the runner implements it.
+sees them as the user's. Changing the owner as root would need root
+to act on paths the agent controls, and on the macOS mount any `chown`
+reads back as root, which leaves the file worse off
+([T6](../spike/BRIDGE.md#t6-handing-files-back-to-agent)). Instead, a managed `PostToolUse` hook on those tools runs as `agent`, like
+any hook, and copies the file over itself: a new file with the same
+content, mode and timestamps, renamed into place. The file is then
+`agent`'s wherever the mount reports owners faithfully (volumes, and bind
+mounts on Linux), and `claude` can still write it through the group. The hook does nothing `agent` couldn't do itself, so
+no tricks with links or paths gain anything. It acts only on a regular
+file owned by `claude`, with one link, inside a writable workspace mount
+and reached without symlinks; it drops setuid and setgid bits, and
+leaves the file alone if it changed during the copy. It never blocks the
+tool call.
 
 The CLI learns each command's working directory from a temporary file the
 command writes, so the agent can point its next command at another
@@ -351,7 +354,14 @@ not before.
 
 ## Open questions
 
-None at the moment. New ones are added here as they come up.
+- **Owners on the macOS mount.** Podman's virtiofs mount on macOS
+  reports a file's owner inconsistently: the same file reads as `agent`'s
+  in one process and root's in another, whoever created it. When it
+  reads as root's, `agent` can't `chmod` it, so a script can't be made
+  executable, with or without the two users. On the host every file stays
+  the user's. envctl's own Podman machine (phase 5) needs a mount that
+  reports owners consistently, or a workspace copy of the folder kept in
+  a volume and synced with the host.
 
 ## Considered, not planned
 
