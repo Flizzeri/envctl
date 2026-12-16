@@ -52,7 +52,7 @@ does not try to work around it.
 HOST (trusted)                              CONTAINERS (untrusted)
 ┌───────────────────────────────┐           ┌──────────────────────────────────┐
 │ envctl daemon + CLI           │◄─request──│ envctl-request (MCP tool)        │
-│  control socket (0600)        │  socket   │ claude: Desktop's helper + CLI   │
+│  control socket (0600)        │  pipe     │ claude: Desktop's helper + CLI   │
 │ Claude Desktop                │           │ agent: commands, hooks, MCP      │
 │  mod pane: config, plan,      │           │ mounts: rw · ro · volume ·       │
 │  approvals                    │           │ hidden (note) · redacted .env    │
@@ -70,9 +70,9 @@ HOST (trusted)                              CONTAINERS (untrusted)
 | `envctl` daemon and CLI | host | Turns environment files into running containers: images, networks, proxy, SSH identity. Holds the approval queue and audit log. |
 | Desktop mod | host, local desktop session | Config editor, plan of each change with its cost, approval queue, start, stop, rebuild. |
 | Workspace container | container | Claude Code and the desktop's helper (installed by the app, run as `claude`), the agent's tools (run as `agent`), the mounts. sshd in inetd mode only. |
-| `envctl-runner` | workspace, as root | Starts every command Claude Code spawns as `agent`, for `claude` only. See [The desktop session](#the-desktop-session). |
+| `envctl-runner` | workspace, as root | Starts every command Claude Code spawns as `agent`, and envctl's own hooks as `envctl-hook`, for `claude` only. See [The desktop session](#the-desktop-session). |
 | Egress proxy | its own container | HTTPS (CONNECT) to allow-listed names only. Refuses IP literals and private, loopback and link-local addresses; dials the address it checked. No TLS interception. |
-| `envctl-request` | workspace | MCP tool through which the agent asks for a toolchain, a package or a host. |
+| `envctl-request` | workspace | MCP tool through which the agent asks for a toolchain, a package or a host. Requests reach the daemon through `envctl-request-relay`, which the daemon starts with `<engine> exec -i`. |
 
 ### Trust rules
 
@@ -80,15 +80,19 @@ HOST (trusted)                              CONTAINERS (untrusted)
    runs on the host, outside the agent's reach.
 2. The model never approves. Approvals are button clicks; request text is
    never passed to a model on the host.
-3. Two sockets: the control socket (full power) is never mounted; each
-   container gets only a narrow request socket. Mounts are never requestable.
+3. The control socket (full power) never enters a container. A
+   container's only channel to the daemon is a request relay that the
+   daemon itself starts with `<engine> exec -i`, the same pattern as SSH,
+   so nothing is mounted on any engine, including Podman's VM on macOS.
+   Mounts are never requestable.
 4. Nothing of the host's identity crosses: no SSH agent forwarding, no
    container engine socket, no credential folders, no envctl state.
 5. Egress is enforced by the network; proxy settings inside the container
    are a convenience only.
-6. Nothing the agent runs shares a user with the desktop's helper. The
-   helper holds the bridge to the host and the Claude sign-in; the agent's
-   processes can't reach either.
+6. Nothing the agent runs shares a user with the desktop's helper or with
+   envctl's own hooks. The helper holds the bridge to the host and the
+   Claude sign-in, and the hooks decide which tools the session may call;
+   the agent's processes can't reach either.
 
 ### Mounts
 
@@ -119,6 +123,13 @@ checks run again at `apply`, so what was approved is what gets mounted.
 ```toml
 { host = "~/.ssh", at = "/home/agent/.ssh", mode = "ro", sensitive = true }
 ```
+
+`hidden` and `redacted` remove a path from the working tree, not from git
+history. When the mounted repository's history contains such a path,
+`plan` warns, names the path, and says how to purge it; the managed
+instructions tell the agent that a hidden path's history is off-limits
+too. It warns rather than refuses: hiding `.git` would break git for the
+agent.
 
 ### Egress
 
@@ -157,7 +168,8 @@ Seatbelt:
   the sign-in live in its home, which only it can open.
 - **`agent`** runs everything the agent starts. Its processes can't open
   `claude`'s home or socket, and can't read or trace `claude`'s
-  processes.
+  processes. On Podman, `/proc` is mounted with `hidepid=2`, so they
+  don't see them at all.
 - **`envctl-runner`** joins them. Managed settings set Claude Code's
   `CLAUDE_CODE_SHELL_PREFIX` to a root-owned client, so every shell
   command Claude Code spawns, Bash calls, hooks and MCP server startup
@@ -167,6 +179,11 @@ Seatbelt:
   environment and the caller's standard streams. Exit codes and signals
   pass through. If the runner can't run a command as `agent`, nothing
   runs.
+- **`envctl-hook`** runs envctl's own hooks, such as the MCP gate below.
+  The runner recognises them by their exact root-owned path. A hook run
+  as `agent` could be traced and have its answer changed by a process the
+  agent left behind; one run as a third user can't, whatever the host's
+  `ptrace_scope`.
 
 Root-owned managed settings (`/etc/claude-code/managed-settings.json`)
 close the rest. Nothing in user or project settings overrides them:
@@ -175,18 +192,29 @@ close the rest. Nothing in user or project settings overrides them:
 |---|---|
 | `env.CLAUDE_CODE_SHELL_PREFIX` | Every command goes through the runner |
 | A deny rule for each of the app's servers that reaches out (Chrome, terminal, sessions, settings, scheduled tasks, artifacts, connectors, the registry, and others) | The model can't call them; the app stops offering them |
-| A `PreToolUse` gate on every MCP tool that allows only the servers envctl names | Fails closed for servers the deny list doesn't name, such as connectors named by an ID |
+| A `PreToolUse` gate on every MCP tool that allows only the tools envctl names, each by its full name | Fails closed for anything the deny list doesn't name: connectors named by an ID, new servers, and new tools on a server envctl allows |
 | `allowManagedMcpServersOnly` and `allowManagedHooksOnly` | The workspace's own config can't add an MCP server or a hook |
 | Deny `Edit` in `claude`'s home, and `Read` on the helper's install, `/proc` and the runner | Claude Code's own file tools run as `claude`, outside the runner |
 | `disableBypassPermissionsMode` | None of the above can be skipped |
 
-The app's harmless tools stay: the task list and the view panes. Which
-servers are harmless is envctl's list, not the app's, and it is kept up to
-date with the app.
+The app's harmless tools stay: the task list (`update_plan`, `wrap_up`)
+and the view panes. Which tools are harmless is envctl's list, not the
+app's. It names each tool, so a new app version gets nothing new until
+an envctl release adds it. At each connection envctl also compares the
+server names the app passes its CLI with its own list and says when there
+are new ones; that is a notice, not a control. The deny list by name
+stays as a second layer, and keeps the blocked tools out of the session's
+tool list.
 
 The project's `.claude/` folder is mounted read-only in the workspace,
 because project settings are read by the CLI as `claude`. They are
-edited from the host.
+edited from the host. Telling the CLI to ignore project settings instead
+would lose them entirely.
+
+The CLI learns each command's working directory from a temporary file the
+command writes, so the agent can point its next command at another
+folder. That is accepted: the runner still starts it as `agent`, and
+refuses a folder `agent` can't enter.
 
 On macOS with the planned user engine (phase 6), `claude` and `agent` are
 two macOS users and the runner is part of the envctl daemon.
@@ -202,7 +230,9 @@ interruption), **restart** (mounts: the container is recreated), **rebuild**
 Exfiltration through allowed hosts; the app tools envctl lets through (the
 task list and the view panes) and Terminal panel tabs the user opens, which
 run as `claude`; Claude Code's own permission checks on its file tools,
-which run as `claude` and are limited only by the managed deny rules;
+which run as `claude` and are limited only by the managed deny rules; on
+Docker, which can't hide processes, the command lines of `claude`'s
+processes;
 files written to `rw` mounts that you later run on the host; kernel or
 container runtime escapes (reduced by rootless Podman and optional gVisor;
 on macOS, envctl's own Podman machine mounts only the environments' host
@@ -273,34 +303,14 @@ not before.
 
 ## Open questions
 
-- **macOS hosts.** Rootless Podman on macOS runs containers in a VM. Mounts
-  cross the VM boundary through virtiofs, and a Unix socket on the host
-  cannot be bind-mounted into a container inside it. One option for the
-  request channel is to reuse the SSH pattern: the daemon runs
-  `<engine> exec -i <container> envctl-request-relay` and talks over the
-  pipe, so nothing is mounted on any engine.
-- **Hidden paths and git history.** A path that is `hidden` or `redacted`
-  in the working tree can still be read from `.git` if a secret was ever
-  committed. At minimum validation should warn, and the managed
-  instructions and the docs should say so.
-- **Keeping the app's server list current.** The deny list follows the
-  names the app passes to its CLI, and the gate catches anything new. A
-  new app version can still add a tool to a server envctl allows. envctl
-  should compare the app's list at each connection and say when it has
-  changed.
-- **The gate runs as `agent`.** Like every hook, it goes through the
-  runner. A process the agent left running could attach to it and change
-  its answer. Setting `ptrace_scope` to 1 on envctl's own Podman machine
-  stops that, and so does running the gate elsewhere if Claude Code ever
-  allows it.
 - **What the CLI runs itself.** Claude Code runs some programs outside
-  the prefix, as `claude`, such as git. On the spike's mount, git refuses
-  repositories owned by `agent`, but that rests on how the mount reports
-  owners. Every such program, and what it reads from the workspace,
-  needs to be listed.
-- **Small leaks to `agent`.** The CLI's command line, visible in `/proc`
-  unless it is mounted with `hidepid`, and the temporary file through
-  which a command tells the CLI its working directory.
+  the prefix, as `claude`, git among them. On the spike's mount git
+  refuses repositories owned by `agent`, but that rests on how the mount
+  reports owners. The plan is to give `claude` a `PATH` of envctl
+  stand-ins that hand those programs to the runner, so they run as
+  `agent` like everything else. A spike test
+  ([T5](../spike/BRIDGE.md#t5-what-the-cli-runs-itself)) lists what the
+  CLI actually runs, and how, before the stand-ins are designed.
 
 ## Considered, not planned
 
