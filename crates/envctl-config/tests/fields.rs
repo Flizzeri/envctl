@@ -1,9 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use envctl_config::{
-    Access, AllowEntry, ConfigError, ContainerPath, Engine, EnvVarName, Environment, HostPath, Kex,
-    Mount, Name, Toolchain, parse,
+    Access, ConfigError, ContainerPath, Engine, EnvVarName, Environment, HostPath, Kex, Mount,
+    Name, Toolchain, parse,
 };
+use envctl_egress::Rule;
 
 fn refused(input: &str) -> Vec<ConfigError> {
     parse(input)
@@ -95,8 +96,8 @@ fn spec_example_parses_to_the_expected_value() {
     assert_eq!(
         env.network.allow,
         vec![
-            AllowEntry::new("api.anthropic.com").unwrap(),
-            AllowEntry::new("registry.npmjs.org").unwrap()
+            Rule::parse("api.anthropic.com").unwrap(),
+            Rule::parse("registry.npmjs.org").unwrap()
         ]
     );
     assert_eq!(env.ssh.kex, Kex::PqOnly);
@@ -440,9 +441,9 @@ fn same_toolchain_name_twice_is_refused() {
 fn bad_allow_entries_are_refused() {
     for (bad, needle) in [
         ("", "empty"),
-        ("a b", "whitespace"),
-        (" a", "whitespace"),
-        ("a\\tb", "whitespace"),
+        ("a b", "not allowed"),
+        (" a", "not allowed"),
+        ("a\\tb", "not allowed"),
     ] {
         assert_refused(
             &top(&format!("[network]\nallow = [\"ok.com\", \"{bad}\"]")),

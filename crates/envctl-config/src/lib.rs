@@ -6,8 +6,8 @@ mod parse;
 
 pub use error::{ConfigError, ConfigErrors, Position};
 pub use model::{
-    Access, AllowEntry, ContainerPath, Engine, EnvVarName, Environment, HostPath, Kex, Mount, Name,
-    Network, Ssh, Toolchain, ValueError,
+    Access, ContainerPath, Engine, EnvVarName, Environment, HostPath, Kex, Mount, Name, Network,
+    Ssh, Toolchain, ValueError,
 };
 
 /// The schema version this envctl reads.

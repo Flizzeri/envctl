@@ -8,8 +8,12 @@ One TOML file describes one environment. envctl reads it in two stages:
    `envctl-config` crate implements first.
 2. **Validation** checks what the file would do on this machine: resolving
    host paths, the [mount validation](architecture.md#mount-validation)
-   tiers, nesting and overlap of mounts, reserved container paths, and
-   egress rules. It is specified separately.
+   tiers, nesting and overlap of mounts, and reserved container paths.
+   It is specified separately.
+
+Egress rules are parsed in the first stage: their syntax says everything
+about them, and what a host resolves to is checked by the proxy at each
+connection.
 
 Everything is fail-closed: anything not described here is an error, and an
 error names where it is (`mounts[2].show`, with line and column) and what
