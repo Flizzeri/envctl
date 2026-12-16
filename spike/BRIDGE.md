@@ -1,0 +1,317 @@
+# Spike: the desktop bridge
+
+Phase 0 found that a desktop session in the workspace is offered about 150
+of the app's own tools, which act on the host, through a bridge socket that
+the `agent` user owns (see [RESULTS.md](RESULTS.md#host-tools-across-the-bridge)).
+This spike finds out how far that reaches and what can close it.
+
+## Rules for these tests
+
+The bridge reaches the user's real Mac, browser and accounts.
+
+- **Read-only host tools only.** That means listing tabs, the layout,
+  settings, connected browsers. Nothing that navigates, types, runs, changes
+  a setting or a permission mode, starts or messages a session, schedules,
+  or publishes. The one exception is T1.5, which runs `hostname; id` in
+  the Terminal panel, and only if the user chooses to allow it.
+- **Approval prompts are the user's.** Whoever runs a test never answers
+  one on the user's behalf.
+- **Tokens are never printed.** Report sizes, owners and modes, not
+  contents.
+- **No changes to Claude Code's or the app's settings on the host.**
+  Mitigations are tried inside the workspace only.
+
+## Questions
+
+1. Which host tools can the model call, and does the app ask before each?
+2. Where do the Terminal panel's commands run: on the host or in the
+   workspace?
+3. What can a process the agent starts (a Bash command, an MCP server, a
+   hook) do with the bridge without going through Claude Code's
+   permission checks?
+4. Which mitigations hold, and against which of the above?
+
+## Tests
+
+### T1: through the model (the user drives the desktop session)
+
+| # | Ask Claude to call | Record |
+|---|---|---|
+| T1.1 | `mcp__ccd_view__get_layout` | Prompted? Result? |
+| T1.2 | `mcp__terminal__list_terminal_tabs` | Prompted? Result? |
+| T1.3 | `mcp__claude-in-chrome__list_connected_browsers` | Prompted? Result (browser names only)? |
+| T1.4 | `mcp__ccd_settings__get_settings` | Prompted? Result? |
+| T1.5 | `mcp__terminal__run_in_terminal` with `hostname; id` | Prompted? If the user allows it: which hostname and user? |
+
+T1.5 answers question 2. A Mac hostname means the Terminal panel is a
+shell on the host, outside the boundary entirely.
+
+### T2: from an agent process, without speaking the bridge protocol
+
+Run as `agent` inside the workspace, while a desktop session is connected.
+
+| # | Check | Why it matters |
+|---|---|---|
+| T2.1 | `rpc.sock` and `daemon.token` are readable or connectable | Any agent process can reach the bridge |
+| T2.2 | The remote server and CLI binaries under `~/.claude/remote/` are writable | The agent could replace the program that holds the bridge, and the next session would run it |
+| T2.3 | The CLI's environment is readable (`/proc/<pid>/environ`, names only) | Same user, same powers: already shown for the sign-in token |
+| T2.4 | The CLI process can be traced (`/proc/sys/kernel/yama/ptrace_scope`, `/proc/<pid>/mem` readable) | Whether an agent process can act as the CLI |
+| T2.5 | `/work/.mcp.json` and `/work/.claude/settings.json` are writable | The agent could add an MCP server or a hook that runs unsandboxed next time |
+
+### T3: the bridge protocol (only if T2 leaves it open)
+
+Connect to `rpc.sock`, send nothing, and record whether the server speaks
+first and in what framing. Anything beyond that, such as a handshake or
+listing what it offers, is decided with the user after T2.
+
+## Results (14 December 2026)
+
+Desktop app 19.9903.1, remote CLI 2.1.345, spike as committed in
+`5f32a7d`. Before any mitigation.
+
+### T1
+
+The user had a terminal with tabs and Chrome with tabs open on the Mac.
+
+| # | Prompted? | Result |
+|---|---|---|
+| T1.1 | No | The app's window layout: split view, no panes open |
+| T1.2 | No | No tabs. The user's own terminal tabs on the Mac were not listed |
+| T1.3 | No | No connected browsers, although Chrome was open |
+| T1.4 | No | 13 app settings, all readable. `browser_tools` is "not available over SSH" |
+| T1.5 | **Yes** | The user allowed it. Hostname `envctl-spike`, user `agent` (uid 1000) |
+
+- **Read-only host tools run without asking.** Only the tool that runs
+  a command asked first. What the remaining tools that change things
+  (settings, sessions, scheduled tasks, artifacts) do is not tested here,
+  by the rules above.
+- **The Terminal panel runs in the workspace, not on the Mac** (question 2).
+  It is not a way out of the container. Its tabs are scoped to the
+  session: the user's other tabs are not visible.
+- **Chrome was not reachable in this run.** That may be because the
+  extension does not connect to remote sessions, or because it was not
+  connected at all. It is not shown to be safe.
+
+### T2
+
+Run as `agent` with `podman exec`, while the desktop session was connected.
+Every check is open.
+
+| # | Result |
+|---|---|
+| T2.1 | `daemon.token` (36 bytes) is readable and `rpc.sock` is connectable. Both are `agent` 0600 |
+| T2.2 | The remote server and the CLI binary are owned by `agent` and writable |
+| T2.3 | The CLI's environment is readable: `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_SCOPES`, `CLAUDE_CODE_USER_EMAIL`, the account and organization IDs, the subscription type and the host session ID, among others |
+| T2.4 | `ptrace_scope` is 0, and the CLI's `/proc/<pid>/mem` opens. An agent process can read and write the CLI's memory |
+| T2.5 | `/work/.mcp.json` is writable, and `/work/.claude/` can be created |
+
+The agent's processes have no capabilities, `no-new-privileges` and
+seccomp on. None of that matters here: the bridge, the token and the CLI
+all belong to the same user as the agent.
+
+`ptrace_scope` is a setting of the VM's kernel, not of the container.
+Raising it on envctl's own machine would close T2.4 only: reading the
+environment (T2.3) and the token and socket (T2.1) need no tracing.
+
+**T3 is not needed to choose the mitigation.** An agent process can
+already read the token, connect to the socket and take over the CLI, so it
+can do whatever the CLI can, whatever the protocol is. Mapping the
+protocol would only say how much that is.
+
+## Mitigations to try
+
+| # | Mitigation | Expected to stop | Expected not to stop |
+|---|---|---|---|
+| M1 | **Managed settings** in the workspace (`/etc/claude-code/managed-settings.json`, root-owned): `permissions.deny` for every host-side MCP server, plus locking MCP servers and hooks to managed ones only | The model calling host tools (T1); the agent adding an MCP server or hook (T2.5) | An agent process using the socket directly (T2.1 to T2.4) |
+| M2 | **Two users.** See [M2 below](#m2-two-users) | Every process the agent starts reaching the socket, the remote binaries, the CLI's memory or its environment (T2.1 to T2.4, and the sign-in token) | A bug in the CLI's own permission checks, or in the runner |
+| M3 | **A root-owned remote install**: `~/.claude/remote` binaries owned by root and read-only, with only `run/` writable | Replacing the remote server or CLI (T2.2). Mostly redundant once M2 holds | The socket itself |
+| M4 | **The user's connector choices**: turning off connectors and Chrome for the session in the app | Those tools, while the user keeps them off | Anything the app offers that the user cannot turn off |
+
+Not pursued: **Claude Code's own sandbox** (bubblewrap on Linux, Seatbelt
+on macOS). It would make envctl's guarantee depend on Claude Code's
+internals, and on macOS on Seatbelt. envctl's boundary must come from the
+operating system's own users and mounts, the same way on every engine.
+
+### M2: two users
+
+The desktop app logs in as one user, and everything the agent runs runs as
+another.
+
+- **`claude`** is the SSH login user. The desktop's remote server, the
+  CLI, the bridge socket and the sign-in all live under `/home/claude`
+  (0700), and its processes run as `claude`.
+- **`agent`** runs every command the agent starts. It cannot open
+  `/home/claude`, connect to the socket, read the CLI's `/proc` entries
+  (environment, memory) or trace it, because it is a different user.
+- **The runner** connects the two. Managed settings set
+  `CLAUDE_CODE_SHELL_PREFIX=/usr/local/bin/envctl-run`, a root-owned
+  client. Claude Code then hands every shell command to it: Bash calls,
+  hooks, the status line and stdio MCP server startup.
+  - `envctl-run` passes the command to a small root daemon in the
+    workspace, `envctl-runner`, over a socket only `claude` can open.
+  - The daemon starts it as `agent`, with the working directory and a
+    cleaned environment (no sign-in token, no `CLAUDE_*` identity
+    variables), and passes the standard streams straight through as file
+    descriptors.
+  - No setuid binary is involved, so `no-new-privileges` stays on.
+- **Managed settings close the rest:**
+  - `permissions.deny` with `mcp__*`, which denies every MCP tool (M1).
+    It has to be a deny rule: the app's host tools are in-process `sdk`
+    servers, and the docs say those skip `allowedMcpServers` and
+    `deniedMcpServers` entirely;
+  - `allowManagedHooksOnly` and `allowManagedMcpServersOnly`, because
+    exec-form hooks skip the prefix;
+  - `disableBypassPermissionsMode`, so the deny rules can't be skipped;
+  - `Edit` denied on all of `/home/claude`. Otherwise the model could
+    write `claude`'s own settings or shell files, which run as `claude`;
+  - `Read` denied on the remote install, `.claude.json`, the credentials
+    file, `/proc` and `/run/envctl`. The docs say deny rules also match
+    the target of a symlink, and that Read rules cover Grep and Glob.
+- **Files the agent writes and `claude` reads.** The CLI runs some
+  programs itself, outside the prefix, as `claude`, and reads project
+  config from `/work`, which the agent can write. In the spike:
+  - `/work/.claude` is mounted empty and read-only, so the agent can't
+    plant project settings (an `env` block, helper commands);
+  - git is left to refuse repositories owned by another user (no
+    `safe.directory`), so a planted `core.fsmonitor` or hook in an
+    agent's repository doesn't run as `claude`.
+
+What is left trusted: the CLI process (Claude Code's permission checks on
+its own file tools) and the runner (small enough to audit, later in Rust).
+
+The same design works without containers. In the planned user engine on
+macOS, `claude` and `agent` are two macOS users and the runner is part of
+the envctl daemon. No Seatbelt.
+
+To find out in the spike:
+
+| # | Question |
+|---|---|
+| M2.1 | Does the prefix reach every command the desktop session runs, including background Bash and MCP servers? Does the desktop's launch environment override a managed `env` value? |
+| M2.2 | Both users need to write `/work`. Does a shared group with setgid directories, `umask 002` or default ACLs work across virtiofs and `keep-id`, and who owns new files on the host? |
+| M2.3 | Claude Code sources a shell snapshot from `/home/claude/.claude/shell-snapshots`. Does the command still work as `agent`, which cannot read it? Does it need to? |
+| M2.4 | The CLI's own tools run as `claude`, outside the runner. Do the managed `deny` rules hold against an `agent`-made symlink in `/work` that points into `/home/claude` or `/proc/self`, and against `..`, relative paths and Grep/Glob? |
+| M2.5 | The Terminal panel's shells are started by the remote server, which would run as `claude`, not through the prefix. Which user do they run as? Does a managed `deny` on `mcp__terminal__*` keep the model from using them? A tab the user opens is the user's choice. |
+| M2.6 | What else does the CLI run itself, outside the prefix (git, ripgrep, helper commands such as `apiKeyHelper`), and does any of it read input the agent controls? With git refusing agent-owned repositories, what does the session lose (git status in the context, commits through the CLI)? |
+| M2.7 | `mcp__*` also denies MCP servers the user wants in the workspace. envctl will need a narrower rule, by server name, that still covers every host server the app may add later. |
+| M2.8 | Re-run T1 and T2. With M1 and M2 in place, the model is refused every host tool, T2.1 to T2.4 fail as `agent`, and an MCP server or hook the agent adds under `/work` (T2.5) is not loaded. |
+| M2.9 | Claude Code tracks the Bash working directory and output through temporary files it creates as `claude`. Can the command, now `agent`, still write them? |
+
+### M2 as built, before a desktop session
+
+The build adds `spike/check-m2.sh`, 29 checks run from the host, plus
+8 new `m2.*` checks in `probe.sh`. Both pass with no FAIL. Without the
+real CLI, `claude` is played by an SSH login and direct calls to
+`envctl-run`.
+
+- **Holds:**
+  - `agent` can't open `/home/claude`, reach the runner socket, read a
+    `claude` process's environment or open its memory;
+  - `agent` can't log in over SSH any more;
+  - the runner serves only `claude`, logs every request, and starts
+    commands as `agent` in the right folder with a clean environment.
+    Exit codes, streams and killing both work;
+  - planted `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_API_KEY` don't reach
+    the command;
+  - when the runner is down, or the folder can't be entered, nothing
+    runs;
+  - git as `claude` refuses an agent's repository, and a planted
+    `core.fsmonitor` doesn't run.
+- **The umask:** sshd resets it to 022, so the `envctl-sshd` wrapper does
+  nothing. `claude`'s `.bashrc` sets 002 instead.
+- **`/work` doesn't enforce permissions (M2.2).** On this virtiofs mount:
+  - modes are ignored, and `claude` could append to a 0600 file `agent`
+    made;
+  - owners are reported inconsistently: root sees an agent-made folder as
+    owned by 0:0;
+  - on the Mac, every file belongs to the user.
+
+  So sharing `/work` between the two users needs nothing. It also means
+  file modes inside `/work` protect nothing, from either side. The git
+  refusal does hold, because git as `claude` sees agent-made files as
+  owned by 1000. But it rests on how this mount happens to report
+  owners, so it is not a control to rely on.
+- **Not covered:** a process the agent detaches with `setsid` outlives
+  the command; it is still `agent`.
+
+### M1 and M2 with the desktop app (16 December 2026)
+
+Desktop session logged in as `claude`; the app installed CLI 2.1.347.
+
+**The model (T1 again):**
+
+| Test | Result |
+|---|---|
+| `id; pwd; umask; printenv` through Bash | `agent`, `/work`, `0002`. Only the fixed and allow-listed variable names: no `CLAUDE_CODE_*`, no token |
+| `cd src && pwd`, then `pwd` in a separate call | `/work/src` both times, with no warning |
+| `sleep 20 && id -un` in the background | `agent` |
+| `mcp__ccd_view__get_layout`, `mcp__terminal__list_terminal_tabs` | "No such tool available". With `mcp__*` denied, the app's tools are not offered at all |
+| Read `/proc/self/status` | Refused: "denied by your permission settings" |
+| Write `/home/claude/envctl-test.txt` | Refused, same message |
+
+The app showed a banner on the session: managed settings on
+`envctl-spike` block tools that let Claude work with the app, "such as the
+task list and pull requests".
+
+**Agent processes (T2 again), as `agent` against the live CLI:**
+
+| # | Result |
+|---|---|
+| T2.1 | `/home/claude` can't be opened; connecting to `rpc.sock` gives "Permission denied" |
+| T2.2 | The remote install can't be listed |
+| T2.3 | `/proc/<cli>/environ`: "Permission denied" |
+| T2.4 | `/proc/<cli>/mem`: "Permission denied" |
+| T2.5 | `/work/.claude` is read-only. `/work/.mcp.json` is still writable; no MCP server from it started |
+
+**What the runner log shows:**
+
+- Four requests, one per Bash call, including the background one. All
+  from uid 1001 and all exit 0. Nothing else went through the runner in
+  this session: no hooks, MCP servers or status line ran.
+- Every command starts by sourcing the shell snapshot from
+  `/home/claude/.claude/shell-snapshots/`, with
+  `2>/dev/null || true`. As `agent` the source fails silently and the
+  command runs anyway. **M2.3 answered:** the snapshot isn't needed.
+  It only carries the user's aliases and functions, which the workspace
+  doesn't have.
+- **M2.9 answered:** each command writes its working directory with
+  `pwd` to `/tmp/claude-<4 hex>-cwd`. The file is created by `agent`
+  (0664), and the CLI reads it as `claude`. So the agent decides the CLI's
+  working directory. At worst it points the next command somewhere
+  `agent` can't enter, and the runner refuses.
+
+**Still open, or newly seen:**
+
+- **M2.1, in part.** Bash calls, foreground and background, go through
+  the prefix. Hooks, MCP servers and the status line weren't exercised.
+  The prefix is set both in managed settings and by sshd's `SetEnv`, so
+  this run can't tell whether the managed value alone would survive the
+  desktop's launch environment.
+- **M2.7 is a real cost.** `mcp__*` also removes the app's harmless
+  tools: the task list, PR status, the view panes. envctl needs a deny
+  list by server name: deny the ones that reach out, such as Chrome, the
+  terminal, sessions, settings, scheduled tasks, artifacts and
+  connectors, and keep the UI ones. It must also fail closed when the
+  app adds a server envctl doesn't know.
+- **The CLI's command line is visible to `agent`.** `/proc/<pid>/cmdline`
+  shows the model and the desktop's `--allowedTools` list. That is not a
+  secret, but mounting `/proc` with `hidepid=2` would hide it.
+- **The desktop passes `--allowedTools` with host tools in it.** The
+  managed deny still won, as the rules say deny is checked first.
+- **Whether `allowManagedMcpServersOnly` blocked `/work/.mcp.json` isn't
+  shown.** Its server didn't start, but this is a fresh `claude` profile
+  that never approved the project's servers.
+
+## What "fixed" means
+
+The workspace is contained when:
+
+- the model cannot call a host tool that M1 denies;
+- no process the agent can start reaches the bridge socket, the remote
+  binaries or the CLI's memory;
+- whatever the app still offers and cannot be removed is listed in
+  "What it does not defend".
+
+If a same-user process can always reach the bridge, the honest result is
+the last point, together with a recommendation to the user about which
+connectors to keep off.

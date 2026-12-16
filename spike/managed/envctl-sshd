@@ -1,0 +1,5 @@
+#!/bin/sh
+# sshd for the desktop's ProxyCommand. Sessions inherit this umask, so files claude
+# creates in /work are group-writable for agent.
+umask 002
+exec /usr/sbin/sshd -i "$@"

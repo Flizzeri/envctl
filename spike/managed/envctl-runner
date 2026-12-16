@@ -1,0 +1,289 @@
+#!/usr/bin/python3 -I
+"""envctl-runner: Phase 0 spike. Root daemon that runs commands as agent for claude.
+
+Listens on /run/envctl/runner.sock. Serves only SO_PEERCRED uid 1001 (claude).
+Each request carries argv, cwd, an environment and the client's stdin, stdout and
+stderr as file descriptors. The command runs as agent (uid 1000) in its own session.
+The reply is a line "EXIT <n>" or "REFUSED <why>". The client may send "SIG <n>".
+"""
+
+import grp
+import json
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import time
+
+RUN_DIR = "/run/envctl"
+SOCK = RUN_DIR + "/runner.sock"
+LOG = RUN_DIR + "/runner.log"
+CLAUDE_UID = 1001
+AGENT_UID = AGENT_GID = 1000
+MAX_REQUEST = 1 << 20
+KILL_GRACE = 2.0
+FORWARDED = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+
+BASE_ENV = {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": "/home/agent",
+    "USER": "agent",
+    "LOGNAME": "agent",
+    "SHELL": "/bin/bash",
+    "LANG": "C.UTF-8",
+}
+PROXY_VARS = ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "NO_PROXY", "no_proxy")
+CLIENT_VARS = ("TERM", "COLORTERM", "COLUMNS", "LINES", "NO_COLOR", "FORCE_COLOR", "CLAUDECODE", "GIT_EDITOR")
+
+
+class Refused(Exception):
+    pass
+
+
+def log(peer_uid, argv, cwd, status):
+    line = "%s peer uid %s argv=%s cwd=%s status=%s\n" % (
+        time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        peer_uid,
+        json.dumps(argv, ensure_ascii=False)[:500],
+        json.dumps(cwd, ensure_ascii=False),
+        status,
+    )
+    os.write(2, line.encode("utf-8", "replace"))
+
+
+def build_env(requested):
+    env = dict(BASE_ENV)
+    for name in PROXY_VARS:
+        if name in os.environ:
+            env[name] = os.environ[name]
+    for name in CLIENT_VARS:
+        value = requested.get(name)
+        if isinstance(value, str) and "\0" not in value:
+            env[name] = value
+    return env
+
+
+def read_request(conn):
+    """Return (request dict, fds). Raises Refused."""
+    conn.settimeout(10)
+    try:
+        head, fds, _, _ = socket.recv_fds(conn, 4, 3)
+    except (OSError, TimeoutError) as e:
+        raise Refused("no request received (%s)" % e)
+    try:
+        if len(head) < 4:
+            raise Refused("short request header")
+        (length,) = struct.unpack("!I", head)
+        if length > MAX_REQUEST:
+            raise Refused("request too large (%d bytes)" % length)
+        if len(fds) != 3:
+            raise Refused("expected 3 file descriptors, got %d" % len(fds))
+        body = b""
+        while len(body) < length:
+            chunk = conn.recv(length - len(body))
+            if not chunk:
+                raise Refused("request cut short")
+            body += chunk
+        try:
+            req = json.loads(body)
+            argv, cwd, env = req["argv"], req["cwd"], req["env"]
+        except (ValueError, KeyError, TypeError):
+            raise Refused("malformed request")
+        if not (isinstance(argv, list) and all(isinstance(a, str) for a in argv)):
+            raise Refused("argv must be a list of strings")
+        if not isinstance(cwd, str) or not cwd.startswith("/"):
+            raise Refused("cwd must be an absolute path")
+        if not isinstance(env, dict):
+            raise Refused("env must be an object")
+        return req, fds
+    except Refused:
+        for fd in fds:
+            os.close(fd)
+        raise
+    finally:
+        conn.settimeout(None)
+
+
+def become_agent():
+    os.setgroups([AGENT_GID])
+    os.setgid(AGENT_GID)
+    os.setuid(AGENT_UID)
+
+
+def run_child(argv, cwd, env, fds, errfd):
+    """In the forked child. Never returns."""
+    try:
+        os.setsid()
+        become_agent()
+        os.umask(0o002)
+        os.chdir(cwd)
+        for target, fd in enumerate(fds):
+            os.dup2(fd, target)
+        for fd in fds:
+            if fd > 2:
+                os.close(fd)
+        if len(argv) == 1:
+            os.execve("/bin/bash", ["/bin/bash", "-c", argv[0]], env)
+        os.execvpe(argv[0], argv, env)
+    except BaseException as e:
+        try:
+            os.write(errfd, ("cannot start the command as agent (%s)" % e).encode("utf-8", "replace"))
+        finally:
+            os._exit(126)
+
+
+def signal_group(pgid, sig):
+    """Signal a process group as agent: root has no CAP_KILL here, agent owns the group."""
+    pid = os.fork()
+    if pid == 0:
+        try:
+            become_agent()
+            os.killpg(pgid, sig)
+        except OSError:
+            pass
+        os._exit(0)
+    os.waitpid(pid, 0)
+
+
+def serve(conn, peer_uid):
+    argv, cwd = [], ""
+    try:
+        if peer_uid != CLAUDE_UID:
+            raise Refused("peer uid %d is not allowed (only uid %d)" % (peer_uid, CLAUDE_UID))
+        req, fds = read_request(conn)
+        argv, cwd = req["argv"], req["cwd"]
+        if not argv:
+            for fd in fds:
+                os.close(fd)
+            raise Refused("no command given")
+        errr, errw = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(errr)
+            run_child(argv, cwd, build_env(req["env"]), fds, errw)
+        os.close(errw)
+        for fd in fds:
+            os.close(fd)
+        problem = os.read(errr, 4096)
+        os.close(errr)
+        if problem:
+            os.waitpid(pid, 0)
+            raise Refused(problem.decode("utf-8", "replace"))
+        status = supervise(conn, pid)
+        log(peer_uid, argv, cwd, status)
+        try:
+            conn.sendall(("EXIT %d\n" % status).encode())
+        except OSError:
+            pass  # the client is gone
+    except Refused as e:
+        log(peer_uid, argv, cwd, "refused: %s" % e)
+        try:
+            conn.sendall(("REFUSED %s\n" % e).encode())
+        except OSError:
+            pass
+
+
+def supervise(conn, pid):
+    """Wait for the child, forwarding signals; return its exit status (128+n if signalled)."""
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_w, False)
+    signal.signal(signal.SIGCHLD, lambda *a: None)
+    signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+    pending = b""
+    deadline = None
+    client_open = True
+    while True:
+        done, st = os.waitpid(pid, os.WNOHANG)
+        if done:
+            if deadline is not None or not client_open:
+                signal_group(pid, signal.SIGKILL)  # stragglers of an abandoned command
+            code = os.waitstatus_to_exitcode(st)
+            return code if code >= 0 else 128 - code
+        if deadline is not None and time.monotonic() >= deadline:
+            signal_group(pid, signal.SIGKILL)
+            deadline = None
+        timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+        watch = [wake_r] + ([conn] if client_open else [])
+        ready, _, _ = select.select(watch, [], [], timeout)
+        if wake_r in ready:
+            os.read(wake_r, 512)
+        if conn in ready:
+            data = conn.recv(256)
+            if not data:
+                client_open = False
+                signal_group(pid, signal.SIGTERM)
+                deadline = time.monotonic() + KILL_GRACE
+                continue
+            pending += data
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == b"SIG" and parts[1].isdigit():
+                    sig = int(parts[1])
+                    if sig in FORWARDED:
+                        signal_group(pid, sig)
+
+
+def main():
+    gid = grp.getgrnam("envctl-run").gr_gid
+    os.makedirs(RUN_DIR, mode=0o750, exist_ok=True)
+    os.chown(RUN_DIR, 0, gid)
+    os.chmod(RUN_DIR, 0o750)
+    # stderr is the log, stdin and stdout are nothing
+    logfd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    os.chmod(LOG, 0o600)
+    devnull = os.open(os.devnull, os.O_RDWR)
+    os.dup2(devnull, 0)
+    os.dup2(devnull, 1)
+    os.dup2(logfd, 2)
+    for fd in (logfd, devnull):
+        if fd > 2:
+            os.close(fd)
+
+    try:
+        os.unlink(SOCK)
+    except FileNotFoundError:
+        pass
+    old = os.umask(0o117)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(SOCK)
+    os.umask(old)
+    os.chown(SOCK, 0, gid)
+    os.chmod(SOCK, 0o660)
+    srv.listen(16)
+
+    signal.signal(signal.SIGCHLD, lambda *a: reap())
+    os.write(2, ("%s runner started pid %d\n" % (time.strftime("%Y-%m-%dT%H:%M:%S%z"), os.getpid())).encode())
+    while True:
+        try:
+            conn, _ = srv.accept()
+        except InterruptedError:
+            continue
+        creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        _, peer_uid, _ = struct.unpack("3i", creds)
+        if os.fork() == 0:
+            srv.close()
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            code = 0
+            try:
+                serve(conn, peer_uid)
+            except BaseException as e:
+                log(peer_uid, [], "", "error: %r" % e)
+                code = 1
+            finally:
+                os._exit(code)
+        conn.close()
+
+
+def reap():
+    try:
+        while os.waitpid(-1, os.WNOHANG)[0]:
+            pass
+    except ChildProcessError:
+        pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

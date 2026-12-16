@@ -1,0 +1,18 @@
+{
+  "env": { "CLAUDE_CODE_SHELL_PREFIX": "/usr/local/bin/envctl-run" },
+  "permissions": {
+    "deny": [
+      "mcp__*",
+      "Edit(//home/claude/**)",
+      "Read(//home/claude/.claude/remote/**)",
+      "Read(//home/claude/.claude.json)",
+      "Read(//home/claude/.claude/.credentials.json)",
+      "Read(//proc/**)",
+      "Read(//run/envctl/**)"
+    ],
+    "disableBypassPermissionsMode": "disable"
+  },
+  "allowManagedHooksOnly": true,
+  "allowManagedMcpServersOnly": true,
+  "allowedMcpServers": []
+}

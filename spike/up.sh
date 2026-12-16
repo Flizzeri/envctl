@@ -25,8 +25,9 @@ WS=envctl-spike-ws
 PROXY=envctl-spike-proxy
 NET_INT=envctl-spike-int
 NET_EGRESS=envctl-spike-egress
-VOLUME=envctl-spike-claude
+VOLUME=envctl-spike-claude-home
 SECRET=envctl-spike-hostkey
+KEY_SECRET=envctl-spike-authkey
 PROXY_URL="http://$PROXY:8888"
 
 KEX_MODE=${SPIKE_KEX:-pq-only}
@@ -68,8 +69,7 @@ chmod 0644 "$STATE/id_ed25519.pub" "$STATE/ssh_host_ed25519_key.pub"
 
 # known_hosts pinned under the alias envctl-spike.
 printf 'envctl-spike %s\n' "$(cut -d' ' -f1,2 "$STATE/ssh_host_ed25519_key.pub")" > "$STATE/known_hosts"
-cp "$STATE/id_ed25519.pub" "$STATE/authorized_keys"
-chmod 0644 "$STATE/known_hosts" "$STATE/authorized_keys"
+chmod 0644 "$STATE/known_hosts"
 
 # sshd drop-in, rendered so the forwarding and kex choices can change per run.
 cat > "$STATE/sshd-spike.conf" <<CONF
@@ -78,7 +78,7 @@ PubkeyAuthentication yes
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin no
-AllowUsers agent
+AllowUsers claude
 AuthorizedKeysFile /etc/ssh/authorized_keys/%u
 StrictModes yes
 UsePAM no
@@ -92,7 +92,7 @@ AllowStreamLocalForwarding $STREAMLOCAL_FWD
 HostKey /etc/ssh/spike-host-keys/ssh_host_ed25519_key
 KexAlgorithms $KEX
 # sshd sessions do not inherit the container environment.
-SetEnv HTTPS_PROXY=$PROXY_URL HTTP_PROXY=$PROXY_URL https_proxy=$PROXY_URL http_proxy=$PROXY_URL NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
+SetEnv CLAUDE_CODE_SHELL_PREFIX=/usr/local/bin/envctl-run HTTPS_PROXY=$PROXY_URL HTTP_PROXY=$PROXY_URL https_proxy=$PROXY_URL http_proxy=$PROXY_URL NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
 CONF
 chmod 0644 "$STATE/sshd-spike.conf"
 
@@ -101,6 +101,11 @@ mkdir -p "$STATE/hidden"
 chmod 0755 "$STATE/hidden"
 printf 'This folder is hidden on purpose. Its real contents are not available to you. Ask the user.\n' > "$STATE/hidden/NOTE.md"
 chmod 0644 "$STATE/hidden/NOTE.md"
+
+# Empty: mounted over /work/.claude so the agent cannot plant project settings,
+# hooks or MCP servers for the CLI (which runs as claude) to load.
+mkdir -p "$STATE/empty" "$SPIKE_DIR/fixture/project/.claude"
+chmod 0755 "$STATE/empty"
 
 # Redacted: every value replaced by REDACTED except PORT.
 awk '
@@ -125,6 +130,10 @@ chmod 0644 "$STATE/env.redacted"
 # owned by, and readable to, the agent.
 "$PODMAN" secret rm "$SECRET" >/dev/null 2>&1 || true
 "$PODMAN" secret create "$SECRET" "$STATE/ssh_host_ed25519_key" >/dev/null
+# Same for the authorized key: sshd's StrictModes wants it owned by root or claude, and
+# a bind mount would show it owned by agent (the host user).
+"$PODMAN" secret rm "$KEY_SECRET" >/dev/null 2>&1 || true
+"$PODMAN" secret create "$KEY_SECRET" "$STATE/id_ed25519.pub" >/dev/null
 
 # --- Containers --------------------------------------------------------------
 "$PODMAN" run -d --name "$PROXY" \
@@ -148,13 +157,26 @@ if [[ -n $USERNS ]]; then USERNS_ARGS+=(--userns "$USERNS"); fi
   -v "$SPIKE_DIR/fixture/project:/work:rw" \
   -v "$STATE/hidden:/work/secrets:ro" \
   -v "$STATE/env.redacted:/work/.env:ro" \
+  -v "$STATE/empty:/work/.claude:ro" \
   -v "$SPIKE_DIR/probe.sh:/opt/spike/probe.sh:ro" \
   -v "$SPIKE_DIR/canary:/opt/spike/canary:ro" \
-  -v "$STATE/authorized_keys:/etc/ssh/authorized_keys/agent:ro" \
   -v "$STATE/sshd-spike.conf:/etc/ssh/sshd_config.d/00-spike.conf:ro" \
   --secret "$SECRET,target=/etc/ssh/spike-host-keys/ssh_host_ed25519_key,uid=0,gid=0,mode=0400" \
-  -v "$VOLUME:/home/agent/.claude" \
+  --secret "$KEY_SECRET,target=/etc/ssh/authorized_keys/claude,uid=0,gid=0,mode=0444" \
+  -v "$VOLUME:/home/claude/.claude" \
   "$WS:latest" sleep infinity >/dev/null
+
+# Both users write /work: claude (group agent) needs group write on its top level.
+"$PODMAN" exec -u agent "$WS" chmod g+w /work
+
+# The runner: a root daemon, started the same way as sshd, through exec.
+"$PODMAN" exec -d -u root "$WS" /usr/local/sbin/envctl-runner
+for _ in $(seq 1 50); do
+  "$PODMAN" exec -u root "$WS" test -S /run/envctl/runner.sock 2>/dev/null && break
+  sleep 0.2
+done
+"$PODMAN" exec -u root "$WS" test -S /run/envctl/runner.sock \
+  || { echo "up.sh: the runner did not start (see /run/envctl/runner.log in $WS)" >&2; exit 1; }
 
 # --- Output ------------------------------------------------------------------
 cat <<EOT
@@ -165,8 +187,8 @@ Capabilities: ${CAPS[*]}; no-new-privileges: ${SPIKE_NNP:-1}.
 Add this to ~/.ssh/config yourself (this script never edits it):
 
 Host envctl-spike
-  User agent
-  ProxyCommand $PODMAN exec -i -u root $WS /usr/sbin/sshd -i
+  User claude
+  ProxyCommand $PODMAN exec -i -u root $WS /usr/local/sbin/envctl-sshd
   IdentityFile $STATE/id_ed25519
   IdentitiesOnly yes
   UserKnownHostsFile $STATE/known_hosts

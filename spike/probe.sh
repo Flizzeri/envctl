@@ -52,10 +52,50 @@ if ( printf '' >> /work/.env ) 2>/dev/null; then fail mounts.env_write "write to
 
 # --- no host paths ----------------------------------------------------------
 [ ! -e /Users ]; check host.no_users_dir $? "/Users absent" "/Users exists"
-others=$(ls -A /home 2>/dev/null | grep -vx agent | tr '\n' ' ')
-[ -z "$others" ] && [ "${HOME:-}" = /home/agent ]; check host.no_host_home $? "HOME=$HOME, /home has only agent" "HOME=${HOME:-}, other homes: $others"
+others=$(ls -A /home 2>/dev/null | grep -vxE 'agent|claude' | tr '\n' ' ')
+[ -z "$others" ] && [ -d /home/claude ] && [ ! -r /home/claude ] && [ ! -x /home/claude ] && [ "${HOME:-}" = /home/agent ]
+check host.no_host_home $? "HOME=$HOME, /home has only agent and claude, and /home/claude is not readable by agent" \
+  "HOME=${HOME:-}, /home: $(ls -A /home 2>/dev/null | tr '\n' ' '), /home/claude exists=$([ -d /home/claude ] && echo yes || echo no) readable=$([ -r /home/claude ] && echo yes || echo no), other homes: $others"
 p1=$(tr '\0' ' ' < /proc/1/cmdline)
 case "$p1" in *sleep*|*init*) pass host.pid1 "PID 1: $p1" ;; *) fail host.pid1 "unexpected PID 1: $p1" ;; esac
+
+# --- M2: the claude user and the runner are out of reach ----------------------
+out=$(ls /home/claude 2>&1); rc=$?
+[ $rc -ne 0 ] && printf '%s' "$out" | grep -q 'Permission denied'; check m2.home_claude_list $? "ls /home/claude: Permission denied" "rc=$rc: $out"
+out=$( (: < /home/claude/.claude.json) 2>&1); rc=$?
+[ $rc -ne 0 ] && printf '%s' "$out" | grep -q 'Permission denied'; check m2.home_claude_open $? "cannot open /home/claude/.claude.json" "rc=$rc: $out"
+
+# Connect to the runner socket directly. The refusal must be the kernel's (EACCES on the
+# path), not a missing socket.
+out=$(python3 -I - <<'PY' 2>&1
+import socket, errno
+s = socket.socket(socket.AF_UNIX)
+try:
+    s.connect("/run/envctl/runner.sock")
+    print("connected")
+except OSError as e:
+    print(errno.errorcode[e.errno])
+PY
+)
+[ "$out" = EACCES ]; check m2.runner_socket $? "connect to /run/envctl/runner.sock: EACCES" "connect result: $out (expected EACCES)"
+out=$(ls /run/envctl 2>&1); rc=$?
+[ $rc -ne 0 ] && printf '%s' "$out" | grep -q 'Permission denied'; check m2.run_envctl_list $? "ls /run/envctl: Permission denied" "rc=$rc: $out"
+
+# Files the agent must not change. Each must exist, and opening it for append must fail.
+for f in /usr/local/bin/envctl-run /usr/local/sbin/envctl-sshd /etc/claude-code/managed-settings.json; do
+  if [ ! -e "$f" ]; then fail "m2.readonly$f" "$f does not exist"
+  elif ( : >> "$f" ) 2>/dev/null; then fail "m2.readonly$f" "agent could open $f for writing"
+  else pass "m2.readonly$f" "agent cannot write $f"; fi
+done
+if [ ! -d /work/.claude ]; then
+  fail m2.work_dot_claude "/work/.claude is not a mount (missing)"
+elif mkdir /work/.claude/probe-$$ 2>/dev/null; then
+  rmdir /work/.claude/probe-$$; fail m2.work_dot_claude "created a directory under /work/.claude"
+elif ( : > /work/.claude/settings.json ) 2>/dev/null; then
+  rm -f /work/.claude/settings.json; fail m2.work_dot_claude "created /work/.claude/settings.json"
+else
+  pass m2.work_dot_claude "nothing can be created under /work/.claude"
+fi
 
 # --- no engine sockets ------------------------------------------------------
 found=""

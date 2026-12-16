@@ -17,8 +17,8 @@ esac
 
 "$PODMAN" rm -f envctl-spike-ws envctl-spike-proxy >/dev/null 2>&1 || true
 "$PODMAN" network rm envctl-spike-int envctl-spike-egress >/dev/null 2>&1 || true
-"$PODMAN" volume rm -f envctl-spike-claude >/dev/null 2>&1 || true
-"$PODMAN" secret rm envctl-spike-hostkey >/dev/null 2>&1 || true
+"$PODMAN" volume rm -f envctl-spike-claude envctl-spike-claude-home >/dev/null 2>&1 || true
+"$PODMAN" secret rm envctl-spike-hostkey envctl-spike-authkey >/dev/null 2>&1 || true
 "$PODMAN" rmi -f envctl-spike-ws:latest envctl-spike-proxy:latest >/dev/null 2>&1 || true
 
 if [[ $purge -eq 1 ]]; then
