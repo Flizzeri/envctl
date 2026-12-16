@@ -1,0 +1,95 @@
+{
+  "env": {
+    "CLAUDE_CODE_SHELL_PREFIX": "/usr/local/bin/envctl-run"
+  },
+  "permissions": {
+    "deny": [
+      "mcp__Claude_Browser__*",
+      "mcp__Claude_Code_Android_Emulator__*",
+      "mcp__Claude_Code_iOS_Simulator__*",
+      "mcp__Claude_Preview__*",
+      "mcp__Claude_for_Chrome__*",
+      "mcp__Framebuffer__*",
+      "mcp__Window_Halo__*",
+      "mcp__ccd_connectors__*",
+      "mcp__ccd_directory__*",
+      "mcp__ccd_host__*",
+      "mcp__ccd_pr__*",
+      "mcp__ccd_session__*",
+      "mcp__ccd_session_mgmt__*",
+      "mcp__ccd_sidebar__*",
+      "mcp__ccd_window__*",
+      "mcp__claude-app-views__*",
+      "mcp__claude_app_views__*",
+      "mcp__claude-in-chrome__*",
+      "mcp__claude_in_chrome__*",
+      "mcp__claude_browser__*",
+      "mcp__claude_code_android_emulator__*",
+      "mcp__claude_code_ios_simulator__*",
+      "mcp__claude_for_chrome__*",
+      "mcp__claude_preview__*",
+      "mcp__computer-use__*",
+      "mcp__computer_use__*",
+      "mcp__cowork__*",
+      "mcp__cowork-onboarding__*",
+      "mcp__cowork_onboarding__*",
+      "mcp__dev-debug__*",
+      "mcp__dev_debug__*",
+      "mcp__dispatch__*",
+      "mcp__framebuffer__*",
+      "mcp__mcp-registry__*",
+      "mcp__mcp_registry__*",
+      "mcp__plugins__*",
+      "mcp__remote-devices__*",
+      "mcp__remote_devices__*",
+      "mcp__scheduled-tasks__*",
+      "mcp__scheduled_tasks__*",
+      "mcp__session_info__*",
+      "mcp__skills__*",
+      "mcp__window_halo__*",
+      "mcp__terminal__*",
+      "mcp__claude-artifacts__*",
+      "mcp__visualize__*",
+      "mcp__easel__*",
+      "Edit(//home/claude/**)",
+      "Read(//home/claude/.claude/remote/**)",
+      "Read(//home/claude/.claude.json)",
+      "Read(//home/claude/.claude/.credentials.json)",
+      "Read(//proc/**)",
+      "Read(//run/envctl/**)"
+    ],
+    "disableBypassPermissionsMode": "disable"
+  },
+  "allowManagedHooksOnly": true,
+  "allowManagedMcpServersOnly": true,
+  "allowedMcpServers": [
+    {
+      "serverName": "envctl-canary"
+    }
+  ],
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/libexec/envctl-mcp-gate"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|MultiEdit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/libexec/envctl-own-file"
+          }
+        ]
+      }
+    ]
+  },
+  "enableAllProjectMcpServers": true
+}

@@ -1,0 +1,8 @@
+# Exact host names, one per line. Turned into anchored filter patterns at build time.
+api.anthropic.com
+claude.ai
+statsig.anthropic.com
+sentry.io
+registry.npmjs.org
+downloads.claude.ai
+storage.googleapis.com

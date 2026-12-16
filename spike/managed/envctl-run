@@ -1,0 +1,71 @@
+#!/usr/bin/python3 -I
+"""envctl-run: Phase 0 spike client for envctl-runner.
+
+Usage: envctl-run '<command>'   runs it with /bin/bash -c, as agent
+       envctl-run prog args...  runs prog with those arguments, as agent
+Claude Code calls this through CLAUDE_CODE_SHELL_PREFIX. It never runs anything
+itself: if the runner refuses or is unreachable it exits 126.
+"""
+
+import json
+import os
+import signal
+import socket
+import struct
+import sys
+
+SOCK = "/run/envctl/runner.sock"
+PASS_ENV = ("TERM", "COLORTERM", "COLUMNS", "LINES", "NO_COLOR", "FORCE_COLOR", "CLAUDECODE", "GIT_EDITOR")
+
+
+def refuse(what, why):
+    sys.stderr.write("envctl-run: refused: %s (%s)\n" % (what, why))
+    sys.exit(126)
+
+
+def main():
+    try:
+        cwd = os.getcwd()
+    except OSError as e:
+        refuse("cannot determine the working directory", e.strerror)
+    body = json.dumps({
+        "argv": sys.argv[1:],
+        "cwd": cwd,
+        "env": {k: os.environ[k] for k in PASS_ENV if k in os.environ},
+    }).encode()
+
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(SOCK)
+        socket.send_fds(s, [struct.pack("!I", len(body)) + body], [0, 1, 2])
+    except OSError as e:
+        refuse("cannot reach the runner", "%s: %s" % (SOCK, e.strerror))
+
+    def forward(signum, _frame):
+        try:
+            s.send(b"SIG %d\n" % signum)
+        except OSError:
+            pass
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, forward)
+
+    buf = b""
+    while True:
+        try:
+            data = s.recv(4096)
+        except OSError as e:
+            refuse("lost the runner", e.strerror)
+        if not data:
+            refuse("the runner closed the connection without an exit status", "nothing is known to have run to completion")
+        buf += data
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            text = line.decode("utf-8", "replace")
+            if text.startswith("EXIT "):
+                sys.exit(int(text[5:]))
+            if text.startswith("REFUSED "):
+                refuse("the runner said no", text[8:])
+
+
+main()

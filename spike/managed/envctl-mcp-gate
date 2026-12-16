@@ -1,0 +1,62 @@
+#!/usr/bin/python3 -I
+"""envctl-mcp-gate: Phase 0 spike PreToolUse hook for MCP tools.
+
+Reads the hook's JSON on stdin. Exit 0 allows, exit 2 blocks (the stderr line is
+shown to the model). Only ccd_turn, ccd_view and the managed canary may use MCP;
+names that do not start with mcp__ are not this hook's business. Anything it
+cannot understand is blocked. Every decision is appended to LOG; a logging
+failure never changes the decision.
+"""
+
+import json
+import os
+import sys
+import time
+
+LOG = "/tmp/envctl-gate.log"
+ALLOWED_PREFIXES = ("mcp__ccd_turn__", "mcp__ccd_view__", "mcp__envctl-canary__")
+
+
+def log(name, verdict):
+    try:
+        line = "%s uid=%d tool=%s %s\n" % (
+            time.strftime("%Y-%m-%dT%H:%M:%S%z"), os.getuid(), json.dumps(name), verdict)
+        fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o666)
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def block(name, message):
+    log(name, "blocked")
+    try:
+        sys.stderr.write(message + "\n")
+    except Exception:
+        pass
+    sys.exit(2)
+
+
+def main():
+    try:
+        raw = sys.stdin.read()
+    except Exception as e:
+        block("?", "envctl: gate cannot read its input (%s); blocked" % e)
+    if not raw.strip():
+        block("?", "envctl: gate got empty input; blocked")
+    try:
+        data = json.loads(raw)
+    except ValueError as e:
+        block("?", "envctl: gate got invalid JSON (%s); blocked" % e)
+    name = data.get("tool_name") if isinstance(data, dict) else None
+    if not isinstance(name, str):
+        block("?", "envctl: gate input has no string tool_name; blocked")
+    if name.startswith(ALLOWED_PREFIXES) or not name.startswith("mcp__"):
+        log(name, "allowed")
+        sys.exit(0)
+    block(name, "envctl: %s is not allowed in this workspace (not on the MCP allow-list)" % name)
+
+
+main()
