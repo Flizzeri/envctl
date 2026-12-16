@@ -398,7 +398,71 @@ From the runner and gate logs:
   servers keep the workspace's own config out.
 - The gate's weakness stands: it runs as `agent`. That is acceptable as
   the net under the deny list, but envctl's own machine should set
-  `ptrace_scope` to 1.
+  `ptrace_scope` to 1. (Since decided: envctl's own hooks will run as a
+  third user, `envctl-hook`; see the architecture's desktop session.)
+
+## T5: what the CLI runs itself
+
+Everything Claude Code starts through `CLAUDE_CODE_SHELL_PREFIX` runs as
+`agent`. Some programs it, and the desktop's remote server, run without
+the prefix, as `claude`: git at least. A git run as `claude` in a
+repository the agent controls reads the agent's `.git/config`, and
+settings such as `core.fsmonitor` run a program. Today git's
+dubious-ownership check stops that, but it also stops the app's own git
+features, and it rests on how the mount reports owners.
+
+The plan is to give `claude` a `PATH` of envctl stand-ins that hand those
+programs to the runner. Before designing them, T5 lists what is run and
+how.
+
+### What the spike adds
+
+- **Logging stand-ins.** `/opt/envctl-t5/shims` (root-owned, 0755) holds
+  one stand-in for every executable on the image's standard `PATH`, plus
+  common names that aren't installed (`rg`, `gh`, `node`, `jq` and
+  others). Each logs, then runs the real program unchanged, or exits 127
+  if there is none. It logs the time, the name, its arguments, its
+  folder, its uid, its parent's command line, its `PATH`, the names of
+  its environment variables, and the values of `GIT_*` variables only.
+  No other values are logged: the CLI's environment holds the sign-in.
+- **`claude`'s `PATH`.** The first line of `claude`'s `.bashrc` puts the
+  stand-ins first. The log shows whether that reaches the remote server
+  and the CLI.
+- **A process watcher.** A root process polls `/proc` every few
+  milliseconds and logs every process of uid 1001 (`claude`), with its
+  parents, each time its command line changes. It catches programs run
+  by absolute path, which the stand-ins can't. It misses very short ones;
+  between the two, little should be missed.
+- **A repository the agent owns.** A volume at `/repo`, created by
+  `agent`, with a few commits. Its `core.fsmonitor` names a canary script
+  that logs the uid it runs as and then fails, so git falls back to its
+  normal scan. Git running as `agent` sets it off with uid 1000; git
+  running as `claude` would set it off with uid 1001, unless git refuses
+  the repository first. In a volume, owners are real, unlike the
+  `/work` mount on macOS.
+
+The logs are in `/run/envctl/t5/`, which only `claude` and root can open;
+the canary's log is in `/tmp`, which both users can write.
+`spike/check-t5.sh` checks all of this before a desktop session.
+
+### Steps (the user drives the desktop session)
+
+| # | Step | What it shows |
+|---|---|---|
+| T5.1 | Connect a new session to `envctl-spike` with the folder `/repo` | What the app runs to install and start its helper and the CLI |
+| T5.2 | Ask for a Bash command, a Grep, a Glob, a Read and an Edit in `/repo` | What the CLI runs around its tools; where its search runs |
+| T5.3 | Open the session's diff view | What the app runs for git, and as which user |
+| T5.4 | Type `@` in the message box and pick a file | How the file list is built |
+| T5.5 | Ask for a commit with Bash | That the commit runs as `agent`, and what the CLI runs around it |
+
+### What T5 answers
+
+- Which programs run as `claude`, started by whom (remote server or
+  CLI), by name or by absolute path, and in which folder.
+- Whether a `PATH` set in `claude`'s `.bashrc` reaches them, or whether
+  envctl needs another way to set it.
+- Whether git as `claude` honoured the agent's repository config
+  (canary uid 1001), or refused the repository, and what the app showed.
 
 ## What "fixed" means
 
