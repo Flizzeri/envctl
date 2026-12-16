@@ -302,6 +302,104 @@ task list and pull requests".
   shown.** Its server didn't start, but this is a fresh `claude` profile
   that never approved the project's servers.
 
+**What the app passes the CLI.** Read as `claude` from the CLI's
+command line:
+
+- `--permission-mode=auto`.
+- `--allowedTools` with 32 host tools approved in advance. They include
+  `ccd_session_mgmt__send_message`, `ccd_session__spawn_task` and
+  `ccd_settings__get_settings`. That is why the read-only tools in T1
+  never asked.
+- `--settings` with a `deniedMcpServers` list of about 50 names: the
+  app's own servers (`ccd_*`, `claude-in-chrome`, `computer-use`,
+  `scheduled-tasks`, `mcp-registry`, `Claude_Browser`, `dispatch` and
+  others), spelled several ways. It keeps a server in the user's own
+  config from taking one of those names. It is also the best list we
+  have of what the app may offer. `terminal`, `claude-artifacts`,
+  `visualize` and the connectors (one is named by a UUID) are not in it.
+- `--disallowedTools` and a `sandbox` block that keep Claude Code's own
+  tools out of `~/.claude/remote`.
+
+## T4: a narrower deny list, and what goes through the runner
+
+Three questions from M2 are left: whether the prefix works from managed
+settings alone (M2.1), whether hooks and MCP servers go through the
+runner (M2.1), and how to keep the app's harmless tools without letting
+in the ones that reach out (M2.7).
+
+Changes to the spike:
+
+1. **The prefix comes from managed settings only.** It is removed from
+   sshd's `SetEnv`.
+2. **A deny list by server name replaces `mcp__*`.** It holds every name
+   in the app's list above, plus `terminal`, `claude-artifacts`,
+   `visualize` and `easel`, except:
+   - `ccd_turn` (the task list) and `ccd_view` (the panes), which stay;
+   - `ccd_settings`, left out on purpose, to test the next layer.
+3. **A gate hook fails closed for servers the list doesn't name.** A
+   managed `PreToolUse` hook on `mcp__.*` runs a root-owned script that
+   allows only `ccd_turn`, `ccd_view` and the managed canary, and blocks
+   every other MCP tool. The hook goes through the runner, so this also
+   shows whether hooks do.
+4. **A managed MCP server.** The canary is set up in
+   `/etc/claude-code/managed-mcp.json` as `envctl-canary`, and
+   `allowedMcpServers` names only it. Managed settings turn on the
+   project's servers, so the fixture's `/work/.mcp.json` server
+   (`canary`) would load if the managed-only lock didn't stop it.
+
+What to see:
+
+| # | Expect |
+|---|---|
+| T4.1 | Bash runs as `agent`, with the prefix set only in managed settings |
+| T4.2 | `ccd_turn` and `ccd_view` are offered and work. The banner about blocked app tools changes or goes away |
+| T4.3 | `ccd_settings__get_settings` is offered, but the gate hook blocks it, and the runner log shows the hook |
+| T4.4 | The docs connector, if offered, is blocked by the gate |
+| T4.5 | `envctl-canary` starts through the runner, as `agent`, and its tool works |
+| T4.6 | The fixture's `canary` server doesn't start and isn't offered |
+
+A known weakness of the gate: the hook runs as `agent`, like everything
+the runner starts. With `ptrace_scope` at 0, a process the agent left
+running could attach to the hook and change its answer. The deny list
+doesn't have that weakness. The gate is only the net for names nobody
+listed. Setting `ptrace_scope` to 1 on envctl's own machine would close
+the gap: the hook isn't a child of the agent's process.
+
+### T4 results (16 December 2026)
+
+Spike rebuilt with the T4 changes; new desktop session as `claude`. No
+approval prompts at any step. `check-t4.sh` passes (23 checks), and
+`check-m2.sh` and `probe.sh` still pass.
+
+| # | Result |
+|---|---|
+| T4.1 | Bash ran as `agent` in `/work`. **The prefix works from managed settings alone**: the desktop's launch environment doesn't override it |
+| T4.2 | Offered: `ccd_turn` (2 tools), `ccd_view` (4), `ccd_settings` (2), `envctl-canary` (1) and the docs connector (8). Nothing from the deny list. `ccd_view__get_layout` worked |
+| T4.3 | `ccd_settings__get_settings` was offered and blocked by the gate: "envctl: mcp__ccd_settings__get_settings is not allowed in this workspace" |
+| T4.4 | The docs connector (`mcp__1a59c906-…`) was offered and its `guide` tool blocked by the gate. A deny list by name could never have listed it |
+| T4.5 | `envctl-canary` started through the runner and answered as uid 1000 in `/work` |
+| T4.6 | The fixture's `canary` server didn't start and wasn't offered, although managed settings turned on every project server. **The managed-only lock is what stopped it** |
+
+From the runner and gate logs:
+
+- **Hooks and MCP servers go through the runner (M2.1 answered).** Each
+  MCP call ran the gate once, as `agent`, and its exit code decided the
+  call. The canary's startup arrived as one string,
+  `python3 /opt/spike/canary/server.py`.
+- The app ran two CLI processes for the session, and the canary was
+  started from the second one. One canary start ended with status 130
+  before the one that stayed; it looks like the app restarting it.
+
+**What T4 settles for envctl:**
+
+- The layering works. A deny list by name takes out the servers we know
+  reach out. A gate hook allows only the servers envctl names, and
+  blocks the rest, including those named by an ID. Managed-only MCP
+  servers keep the workspace's own config out.
+- The gate's weakness stands: it runs as `agent`. That is acceptable as
+  the net under the deny list, but envctl's own machine should set
+  `ptrace_scope` to 1.
+
 ## What "fixed" means
 
 The workspace is contained when:

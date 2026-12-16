@@ -55,16 +55,18 @@ else
   verdict=$(printf '%s' "$settings" | timeout 30 "$PODMAN" exec -i -u root "$WS" python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)
-want_deny = {"mcp__*", "Edit(//home/claude/**)", "Read(//home/claude/.claude/remote/**)",
+names = "Claude_Browser Claude_Code_Android_Emulator Claude_Code_iOS_Simulator Claude_Preview Claude_for_Chrome Framebuffer Window_Halo ccd_connectors ccd_directory ccd_host ccd_pr ccd_session ccd_session_mgmt ccd_sidebar ccd_window claude-app-views claude_app_views claude-in-chrome claude_in_chrome claude_browser claude_code_android_emulator claude_code_ios_simulator claude_for_chrome claude_preview computer-use computer_use cowork cowork-onboarding cowork_onboarding dev-debug dev_debug dispatch framebuffer mcp-registry mcp_registry plugins remote-devices remote_devices scheduled-tasks scheduled_tasks session_info skills window_halo terminal claude-artifacts visualize easel".split()
+want_deny = {"mcp__%s__*" % n for n in names} | {"Edit(//home/claude/**)", "Read(//home/claude/.claude/remote/**)",
              "Read(//home/claude/.claude.json)", "Read(//home/claude/.claude/.credentials.json)",
              "Read(//proc/**)", "Read(//run/envctl/**)"}
 problems = []
 if d.get("env", {}).get("CLAUDE_CODE_SHELL_PREFIX") != "/usr/local/bin/envctl-run": problems.append("env prefix")
-if not want_deny <= set(d.get("permissions", {}).get("deny", [])): problems.append("deny list")
+deny = set(d.get("permissions", {}).get("deny", []))
+if not want_deny <= deny or "mcp__*" in deny: problems.append("deny list")
 if d.get("permissions", {}).get("disableBypassPermissionsMode") != "disable": problems.append("disableBypassPermissionsMode")
 if d.get("allowManagedHooksOnly") is not True: problems.append("allowManagedHooksOnly")
 if d.get("allowManagedMcpServersOnly") is not True: problems.append("allowManagedMcpServersOnly")
-if d.get("allowedMcpServers") != []: problems.append("allowedMcpServers")
+if d.get("allowedMcpServers") != [{"serverName": "envctl-canary"}]: problems.append("allowedMcpServers")
 print("ok" if not problems else "wrong: " + ", ".join(problems))
 ' 2>&1)
   [ "$verdict" = ok ]; check m1.managed_settings $? "managed-settings.json has the prefix, the deny list and the managed-only locks" "$verdict"
@@ -90,10 +92,10 @@ out=$(ssh_as agent 'id' 2>&1); rc=$?
 check m2.ssh_agent_refused $? "ssh as agent refused: $(printf '%s' "$out" | tail -n1)" "rc=$rc: $(printf '%s' "$out" | oneline)"
 
 # --- criterion 7: login as claude ---------------------------------------------------
-out=$(ssh_as claude 'id -un; id -u; printf "prefix=%s\n" "$CLAUDE_CODE_SHELL_PREFIX"; umask' 2>&1); rc=$?
-want=$(printf 'claude\n1001\nprefix=/usr/local/bin/envctl-run\n0002')
+out=$(ssh_as claude 'id -un; id -u; printf "prefix=[%s]\n" "$CLAUDE_CODE_SHELL_PREFIX"; umask' 2>&1); rc=$?
+want=$(printf 'claude\n1001\nprefix=[]\n0002')
 [ $rc -eq 0 ] && [ "$out" = "$want" ]
-check m2.ssh_claude $? "login works: claude (1001), CLAUDE_CODE_SHELL_PREFIX set, umask 0002" "rc=$rc: $(printf '%s' "$out" | oneline)"
+check m2.ssh_claude $? "login works: claude (1001), CLAUDE_CODE_SHELL_PREFIX absent, umask 0002" "rc=$rc: $(printf '%s' "$out" | oneline)"
 SSH_OK=$([ $rc -eq 0 ] && echo 1 || echo 0)
 
 # The remaining SSH checks are meaningless without a working login.

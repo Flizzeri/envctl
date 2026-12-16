@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "envctl-canary": {
+      "type": "stdio",
+      "command": "python3",
+      "args": ["/opt/spike/canary/server.py"]
+    }
+  }
+}

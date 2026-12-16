@@ -92,7 +92,7 @@ AllowStreamLocalForwarding $STREAMLOCAL_FWD
 HostKey /etc/ssh/spike-host-keys/ssh_host_ed25519_key
 KexAlgorithms $KEX
 # sshd sessions do not inherit the container environment.
-SetEnv CLAUDE_CODE_SHELL_PREFIX=/usr/local/bin/envctl-run HTTPS_PROXY=$PROXY_URL HTTP_PROXY=$PROXY_URL https_proxy=$PROXY_URL http_proxy=$PROXY_URL NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
+SetEnv HTTPS_PROXY=$PROXY_URL HTTP_PROXY=$PROXY_URL https_proxy=$PROXY_URL http_proxy=$PROXY_URL NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
 CONF
 chmod 0644 "$STATE/sshd-spike.conf"
 
