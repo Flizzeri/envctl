@@ -68,9 +68,9 @@ HOST (trusted)                              CONTAINERS (untrusted)
 | Component | Runs on | Role |
 |---|---|---|
 | `envctl` daemon and CLI | host | Turns environment files into running containers: images, networks, proxy, SSH identity. Holds the approval queue and audit log. |
-| Desktop mod | host, local desktop session | Config editor, plan of each change with its cost, approval queue, start, stop, rebuild. |
+| Desktop mod | host, local desktop session | Config editor, plan of each change with its cost, approval queue, start, stop, rebuild, and the workspace's git changes. |
 | Workspace container | container | Claude Code and the desktop's helper (installed by the app, run as `claude`), the agent's tools (run as `agent`), the mounts. sshd in inetd mode only. |
-| `envctl-runner` | workspace, as root | Starts every command Claude Code spawns as `agent`, and envctl's own hooks as `envctl-hook`, for `claude` only. See [The desktop session](#the-desktop-session). |
+| `envctl-runner` | workspace, as root | Starts every command Claude Code spawns as `agent`, and envctl's own hooks as `envctl-hook`, for `claude` only. Hands files the CLI writes back to `agent`. See [The desktop session](#the-desktop-session). |
 | Egress proxy | its own container | HTTPS (CONNECT) to allow-listed names only. Refuses IP literals and private, loopback and link-local addresses; dials the address it checked. No TLS interception. |
 | `envctl-request` | workspace | MCP tool through which the agent asks for a toolchain, a package or a host. Requests reach the daemon through `envctl-request-relay`, which the daemon starts with `<engine> exec -i`. |
 
@@ -193,6 +193,7 @@ close the rest. Nothing in user or project settings overrides them:
 | `env.CLAUDE_CODE_SHELL_PREFIX` | Every command goes through the runner |
 | A deny rule for each of the app's servers that reaches out (Chrome, terminal, sessions, settings, scheduled tasks, artifacts, connectors, the registry, and others) | The model can't call them; the app stops offering them |
 | A `PreToolUse` gate on every MCP tool that allows only the tools envctl names, each by its full name | Fails closed for anything the deny list doesn't name: connectors named by an ID, new servers, and new tools on a server envctl allows |
+| A `PostToolUse` hook on Edit, Write and NotebookEdit that has the runner give the file to `agent` | Files the CLI writes stay the agent's (see below) |
 | `allowManagedMcpServersOnly` and `allowManagedHooksOnly` | The workspace's own config can't add an MCP server or a hook |
 | Deny `Edit` in `claude`'s home, and `Read` on the helper's install, `/proc` and the runner | Claude Code's own file tools run as `claude`, outside the runner |
 | `disableBypassPermissionsMode` | None of the above can be skipped |
@@ -222,6 +223,41 @@ repository's config never runs as `claude`; the app and the CLI also
 switch off hooks, `fsmonitor`, transports and credential helpers on
 every call.
 
+**The app's git features are off on purpose.** Because git refuses the
+agent's repository when run as `claude`, the app's diff view, its branch
+name, the git status the CLI adds to the model's context, and subagents
+in their own worktree don't work in a workspace. Git works through the
+agent's Bash, and the managed instructions say to use it. Turning the
+app's features back on would mean either letting `claude`'s git read
+config the agent controls, and trusting the app's overrides to cover
+every driver that config and a `.gitattributes` file can switch on, or
+running the app's git as `agent`, which its shadow folder in `claude`'s
+home and its environment don't allow. The workspace's git changes will
+be shown in the envctl pane instead (phase 4): the daemon runs git in the
+workspace as `agent` and shows its output as text, so a hostile
+repository's config only ever runs as `agent`. envctl never runs git on
+the host in a mounted repository.
+
+**Files the CLI writes are handed back to `agent`.** Claude Code's Edit,
+Write and NotebookEdit tools run as `claude` and replace a file rather
+than write into it, so a file they touch becomes `claude`'s. `agent` can
+still write it (same group) but not `chmod` it, so a script written with
+Write can't be made executable from Bash. On a Linux host with a
+read-write bind mount, `claude`'s uid also maps to a subordinate uid, so
+the user would find edited files owned by someone else; on macOS the host
+sees them as the user's. An ID-mapped mount can't help, as it can't map
+two users in the container to one on the host. Instead, a managed
+`PostToolUse` hook on those tools reaches the runner, which recognises it
+by its exact path, like the gate, and as root gives the file to
+`agent:agent`. It changes only a regular file that is owned by `claude`,
+has exactly one link, and lies inside a writable workspace mount once
+every symlink is resolved, and it opens the file without following
+symlinks; anything else is left as it is and logged. Otherwise a planted
+symlink or hard link could make it hand one of `claude`'s own files,
+such as the sign-in, to the agent. If the hook fails, the file stays
+`claude`'s and nothing else changes. Spike test T6 checks the hook
+before the runner implements it.
+
 The CLI learns each command's working directory from a temporary file the
 command writes, so the agent can point its next command at another
 folder. That is accepted: the runner still starts it as `agent`, and
@@ -244,7 +280,8 @@ run as `claude`; Claude Code's own permission checks on its file tools,
 which run as `claude` and are limited only by the managed deny rules; on
 Docker, which can't hide processes, the command lines of `claude`'s
 processes;
-files written to `rw` mounts that you later run on the host; kernel or
+files written to `rw` mounts that you later run on the host, including
+a repository's git config and hooks, which git on the host obeys; kernel or
 container runtime escapes (reduced by rootless Podman and optional gVisor;
 on macOS, envctl's own Podman machine mounts only the environments' host
 paths, so an escape into the VM does not reach the whole home folder).
@@ -308,27 +345,13 @@ not before.
 | 1 | CLI and daemon MVP: `plan`, `apply`, `up`, `down`, `status` on rootless Podman |
 | 2 | Escape suite: scripted checks and an agent red-team run, in CI |
 | 3 | Change requests and toolchains, approved without a restart |
-| 4 | The desktop mod |
+| 4 | The desktop mod, including the workspace's git changes, read as `agent` |
 | 5 | Breadth: Docker parity, macOS and Windows hosts, gVisor, packages |
 | 6 | A user engine: a dedicated OS user per project, for native toolchains (macOS first) |
 
 ## Open questions
 
-- **The app's git features.** Because git refuses the agent's
-  repository when run as `claude`, the desktop's diff view and branch
-  name don't work in a workspace; git through the agent's Bash does.
-  Turning them back on means letting `claude`'s git read a repository
-  the agent controls, trusting the app's own overrides, or a way to run
-  the app's git as `agent` that keeps its shadow folder working. Until
-  then they stay off.
-- **Who owns files the CLI writes.** Claude Code's Edit and Write tools
-  run as `claude` and replace a file rather than write into it, so edited
-  files become `claude`'s. In the workspace that is harmless (same group,
-  group-writable). On a Linux host with a read-write bind mount,
-  `claude`'s uid maps to a subordinate uid, so the user would find edited
-  files owned by someone else. Options include an ID-mapped mount, or
-  an envctl hook after each Edit or Write that has the runner hand the
-  file back to `agent`.
+None at the moment. New ones are added here as they come up.
 
 ## Considered, not planned
 

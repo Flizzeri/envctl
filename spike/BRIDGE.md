@@ -538,8 +538,28 @@ runs read only `claude`'s own files or list names, and the server's
   would be the only layer left, so the escape suite (phase 2) checks the
   refusal on every engine. `safe.directory` can only add exceptions, so
   it can't make the refusal stricter; envctl never sets it for `claude`.
-- Whether to turn the app's git features back on is a separate choice
-  (see the architecture's open questions).
+- Since decided: the app's git features stay off, and the envctl pane
+  will show the workspace's git changes, read as `agent`. Files the CLI
+  writes will be handed back to `agent` by a hook (T6).
+
+## T6: handing files back to `agent` (planned)
+
+T5 showed that files the CLI's Edit and Write tools touch become
+`claude`'s, so `agent` can't `chmod` them (tested on the `/repo` volume
+and the macOS `/work` mount). The design: a managed `PostToolUse` hook on
+Edit, Write and NotebookEdit, which the runner recognises by its exact
+path and handles itself, as root, by giving the file to `agent:agent`.
+
+T6 checks, from a desktop session:
+
+- After Write and Edit, the file is `agent:agent` and `agent` can `chmod`
+  it. The hook receives the file's final path, after the tool's rename.
+- The runner leaves the file alone, and logs why, when: the last path
+  component is a symlink; a symlinked directory leads outside a writable
+  workspace mount (into `claude`'s home, say); the file has more than one
+  link; it isn't owned by `claude`; it isn't a regular file.
+- A hook that fails, or a runner that refuses, doesn't block the tool
+  call and changes nothing else.
 
 ## What "fixed" means
 
