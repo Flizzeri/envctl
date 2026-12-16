@@ -1,0 +1,83 @@
+#!/bin/bash
+# T5 logging stand-in. Installed once; /opt/envctl-t5/shims/<name> are symlinks to it.
+# Logs one line, then runs the real <name> with the same arguments, streams and exit
+# status. Uses only bash builtins, so it never starts (or logs) another program.
+# Logging is best effort and never changes what the command does. Environment values
+# are never logged, except PATH and GIT_* variables whose names look harmless.
+
+SHIM_DIR=/opt/envctl-t5/shims
+SELF=/usr/local/libexec/envctl-t5-shim
+LOG=/run/envctl/t5/shims.log
+name=${0##*/}
+
+# The real program: first executable file called $name on PATH that is neither in the
+# shim directory nor the shim itself (compared by inode, so symlinks and hard links count).
+real=
+IFS=: read -r -a dirs <<< "${PATH-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+for d in "${dirs[@]}"; do
+  [[ -z $d ]] && d=.
+  [[ $d -ef $SHIM_DIR ]] && continue
+  c=$d/$name
+  [[ -f $c && -x $c ]] || continue
+  [[ $c -ef $SELF ]] && continue
+  real=$c
+  break
+done
+
+log_call() {
+  local ts a x q n p i pid cmd uid ppid k v rest stat line ancestors names git
+  printf -v ts '%(%Y-%m-%dT%H:%M:%S)T' "${EPOCHREALTIME%.*}"
+  ts=$ts.${EPOCHREALTIME#*.}000Z
+  a=
+  for x in "$@"; do
+    printf -v q %q "${x:0:1000}"
+    a+=" $q"
+    ((${#a} > 1001)) && break
+  done
+  a=${a# }
+  a=${a:0:1000}
+
+  ancestors=
+  pid=$PPID
+  for ((i = 0; i < 5 && pid > 1; i++)); do
+    uid=?
+    while IFS=$'\t ' read -r k v rest; do
+      [[ $k == Uid: ]] && { uid=$v; break; }
+    done < "/proc/$pid/status" 2>/dev/null
+    mapfile -d '' -t cmd < "/proc/$pid/cmdline" 2>/dev/null
+    cmd="${cmd[*]}"
+    printf -v q %q "$pid:$uid:${cmd:0:200}"
+    ancestors+=" $q"
+    stat=
+    read -r stat < "/proc/$pid/stat" 2>/dev/null
+    rest=${stat##*) }
+    # shellcheck disable=SC2086  # intentional word splitting of the stat fields
+    set -- $rest
+    pid=${2:-0}
+  done
+  ancestors=${ancestors# }
+
+  names=$(compgen -e)
+  names=${names//$'\n'/ }
+  git=
+  for n in $names; do
+    [[ $n == GIT_* ]] || continue
+    p=${n^^}
+    [[ $p =~ TOKEN|SECRET|KEY|PASS|AUTH|CRED|COOKIE|SESSION ]] && continue
+    printf -v q %q "${!n}"
+    git+=" $n=$q"
+  done
+  git=${git# }
+
+  printf -v line 'ts=%s\tname=%q\treal=%q\tuid=%q\tpid=%q\tcwd=%q\targv=%s\tancestors=%s\tPATH=%q\tenv_names=%q\tgit_env=%s\n' \
+    "$ts" "$name" "${real:-missing}" "$UID" "$$" "$PWD" "$a" "$ancestors" "$PATH" "$names" "$git"
+  printf '%s' "$line" 2>/dev/null >> "$LOG"
+}
+
+{ log_call "$@"; } 2>/dev/null
+
+if [[ -z $real ]]; then
+  echo "$name: command not found" >&2
+  exit 127
+fi
+exec -a "$name" "$real" "$@"

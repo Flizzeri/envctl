@@ -1,0 +1,114 @@
+#!/usr/bin/python3 -I
+"""envctl-t5-watch: Phase 0 spike, T5. Root process that polls /proc and logs every
+process whose real uid is 1001 (claude), each time a (pid, start time, cmdline) triple
+is new. One JSON object per line in /run/envctl/t5-procs.log (root, 0600).
+
+It reads only /proc/<pid>/stat, status and cmdline.
+"""
+
+import json
+import os
+import time
+
+LOG = "/run/envctl/t5-procs.log"
+WATCH_UID = 1001
+INTERVAL = 0.005
+MAX_ANCESTORS = 6
+
+
+def now():
+    t = time.time()
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + ".%06dZ" % int((t % 1) * 1e6)
+
+
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def stat_of(pid):
+    """(ppid, start time, comm), or None if the process is gone or unreadable."""
+    try:
+        data = read("/proc/%d/stat" % pid).decode("utf-8", "replace")
+        comm = data[data.index("(") + 1 : data.rindex(")")]
+        fields = data[data.rindex(")") + 2 :].split()
+        return int(fields[1]), fields[19], comm
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def uid_of(pid):
+    try:
+        for line in read("/proc/%d/status" % pid).split(b"\n"):
+            if line.startswith(b"Uid:"):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def cmdline_of(pid, comm, limit):
+    try:
+        raw = read("/proc/%d/cmdline" % pid)
+    except OSError:
+        return None
+    text = raw.replace(b"\0", b" ").decode("utf-8", "replace").strip()
+    return (text or "[%s]" % comm)[:limit]
+
+
+def ancestors_of(ppid):
+    chain = []
+    while ppid > 0 and len(chain) < MAX_ANCESTORS:
+        st = stat_of(ppid)
+        if st is None:
+            break
+        cmd = cmdline_of(ppid, st[2], 200)
+        chain.append({"pid": ppid, "uid": uid_of(ppid), "cmdline": cmd})
+        ppid = st[0]
+    return chain
+
+
+def main():
+    fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    os.fchmod(fd, 0o600)
+
+    def emit(obj):
+        os.write(fd, (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8", "replace"))
+
+    emit({"event": "start", "ts": now(), "pid": os.getpid(), "uid": os.getuid()})
+    seen = {}  # pid -> set of (start, cmdline)
+    while True:
+        alive = {}
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == os.getpid() or uid_of(pid) != WATCH_UID:
+                continue
+            st = stat_of(pid)
+            if st is None:
+                continue
+            ppid, start, comm = st
+            cmd = cmdline_of(pid, comm, 500)
+            if cmd is None:
+                continue
+            known = seen.get(pid, set())
+            if known and next(iter(known))[0] != start:
+                known = set()  # pid reused by a new process
+            alive[pid] = known
+            if (start, cmd) not in known:
+                known.add((start, cmd))
+                emit({
+                    "ts": now(),
+                    "pid": pid,
+                    "ppid": ppid,
+                    "uid": WATCH_UID,
+                    "cmdline": cmd,
+                    "ancestors": ancestors_of(ppid),
+                })
+        seen = alive
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    main()

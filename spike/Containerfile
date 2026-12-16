@@ -42,6 +42,25 @@ COPY --chown=root:root --chmod=0644 envctl-umask.sh /etc/profile.d/envctl-umask.
 # interactive-only guard.
 RUN sed -i '1i . /etc/profile.d/envctl-umask.sh' /home/claude/.bashrc
 
+# T5: logging stand-ins (one per executable in the standard directories, none for names
+# that are not installed) for what the CLI and the remote server run as claude, a process
+# watcher, and the PATH snippet that puts the stand-ins first. Sourced from the first
+# line of .bashrc, ahead of the umask line and the interactive guard.
+COPY --chown=root:root --chmod=0755 envctl-t5-shim /usr/local/libexec/envctl-t5-shim
+COPY --chown=root:root --chmod=0755 envctl-t5-watch /usr/local/sbin/envctl-t5-watch
+COPY --chown=root:root --chmod=0644 envctl-t5-path.sh /etc/profile.d/envctl-t5-path.sh
+RUN install -d -o root -g root -m 0755 /opt/envctl-t5 /opt/envctl-t5/shims \
+ && for d in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do \
+      for f in "$d"/*; do \
+        if [ -f "$f" ] && [ -x "$f" ]; then basename "$f"; fi; \
+      done; \
+    done > /tmp/t5-names \
+ && sort -u /tmp/t5-names | grep -E '^[A-Za-z0-9._+@-]+$' | while read -r n; do \
+      ln -s /usr/local/libexec/envctl-t5-shim "/opt/envctl-t5/shims/$n"; \
+    done \
+ && rm /tmp/t5-names \
+ && sed -i '1i . /etc/profile.d/envctl-t5-path.sh' /home/claude/.bashrc
+
 ENV HTTPS_PROXY=http://envctl-spike-proxy:8888 \
     HTTP_PROXY=http://envctl-spike-proxy:8888 \
     NO_PROXY=localhost,127.0.0.1

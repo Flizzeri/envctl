@@ -418,10 +418,10 @@ how.
 ### What the spike adds
 
 - **Logging stand-ins.** `/opt/envctl-t5/shims` (root-owned, 0755) holds
-  one stand-in for every executable on the image's standard `PATH`, plus
-  common names that aren't installed (`rg`, `gh`, `node`, `jq` and
-  others). Each logs, then runs the real program unchanged, or exits 127
-  if there is none. It logs the time, the name, its arguments, its
+  one stand-in for every executable on the image's standard `PATH`, and
+  nothing else: a stand-in for a program that isn't installed would make
+  it look installed and change what the CLI does. Each logs, then runs
+  the real program unchanged. It logs the time, the name, its arguments, its
   folder, its uid, its parent's command line, its `PATH`, the names of
   its environment variables, and the values of `GIT_*` variables only.
   No other values are logged: the CLI's environment holds the sign-in.

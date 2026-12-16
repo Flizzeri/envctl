@@ -26,6 +26,7 @@ PROXY=envctl-spike-proxy
 NET_INT=envctl-spike-int
 NET_EGRESS=envctl-spike-egress
 VOLUME=envctl-spike-claude-home
+REPO_VOLUME=envctl-spike-t5-repo
 SECRET=envctl-spike-hostkey
 KEY_SECRET=envctl-spike-authkey
 PROXY_URL="http://$PROXY:8888"
@@ -125,6 +126,7 @@ chmod 0644 "$STATE/env.redacted"
 "$PODMAN" network exists "$NET_INT" || "$PODMAN" network create --internal "$NET_INT" >/dev/null
 "$PODMAN" network exists "$NET_EGRESS" || "$PODMAN" network create "$NET_EGRESS" >/dev/null
 "$PODMAN" volume exists "$VOLUME" || "$PODMAN" volume create "$VOLUME" >/dev/null
+"$PODMAN" volume exists "$REPO_VOLUME" || "$PODMAN" volume create "$REPO_VOLUME" >/dev/null
 # The host key is a podman secret (root:root 0400 inside), not a bind mount: with a
 # user namespace that maps the host user to the agent, a bind-mounted key would be
 # owned by, and readable to, the agent.
@@ -164,6 +166,8 @@ if [[ -n $USERNS ]]; then USERNS_ARGS+=(--userns "$USERNS"); fi
   --secret "$SECRET,target=/etc/ssh/spike-host-keys/ssh_host_ed25519_key,uid=0,gid=0,mode=0400" \
   --secret "$KEY_SECRET,target=/etc/ssh/authorized_keys/claude,uid=0,gid=0,mode=0444" \
   -v "$VOLUME:/home/claude/.claude" \
+  -v "$REPO_VOLUME:/repo" \
+  -v "$STATE/empty:/repo/.claude:ro" \
   "$WS:latest" sleep infinity >/dev/null
 
 # Both users write /work: claude (group agent) needs group write on its top level.
@@ -178,11 +182,65 @@ done
 "$PODMAN" exec -u root "$WS" test -S /run/envctl/runner.sock \
   || { echo "up.sh: the runner did not start (see /run/envctl/runner.log in $WS)" >&2; exit 1; }
 
+# --- T5: log directory, repository, process watcher ----------------------------------
+# The log directory: claude's, and closed to agent. Root has no DAC_OVERRIDE, so it sets the
+# mode while it still owns the directory, then hands it over (CHOWN).
+"$PODMAN" exec -u root "$WS" sh -c 'mkdir -m 0700 /run/envctl/t5 && chown claude:root /run/envctl/t5' \
+  || { echo "up.sh: root could not create /run/envctl/t5 with the capabilities it has (${CAPS[*]})" >&2; exit 1; }
+
+# The canary's log: root creates it, because /tmp is sticky (fs.protected_regular).
+"$PODMAN" exec -u root "$WS" sh -c 'touch /tmp/envctl-t5-fsmonitor.log && chmod 0666 /tmp/envctl-t5-fsmonitor.log'
+
+# /repo: a volume, so its owners are real. Created by agent; left alone if it has a repository.
+"$PODMAN" exec -u root "$WS" chown agent:agent /repo
+# Root has CHOWN but not FOWNER, so once agent owns /repo only agent can chmod it.
+"$PODMAN" exec -u agent "$WS" chmod 2775 /repo
+if ! "$PODMAN" exec -u agent "$WS" test -d /repo/.git; then
+  "$PODMAN" exec -u agent "$WS" bash -c '
+    set -euo pipefail
+    umask 002
+    cd /repo
+    git init -q -b main
+    git config user.name "Spike Agent"
+    git config user.email "agent@envctl-spike.invalid"
+    mkdir -p src .t5
+    printf "# T5 repository\n" > README.md
+    printf "hello\n" > src/hello.txt
+    git add README.md src
+    git commit -q -m "Add README and hello"
+    printf "\nA repository the agent owns.\n" >> README.md
+    git commit -q -am "Describe the repository"
+    cat > .t5/fsmonitor-canary <<"CANARY"
+#!/bin/bash
+# T5 canary: logs the uid it runs as, then fails so git falls back to its normal scan.
+# Builtins only, so a PATH of stand-ins does not log it.
+printf -v t "%(%Y-%m-%dT%H:%M:%S)T" -1
+printf "%sZ uid=%s cwd=%s args=%s\n" "$t" "$UID" "$PWD" "$*" >> /tmp/envctl-t5-fsmonitor.log
+exit 1
+CANARY
+    chmod 0755 .t5/fsmonitor-canary
+    printf ".t5/\n" >> .git/info/exclude
+    git config core.fsmonitor /repo/.t5/fsmonitor-canary
+    chmod -R g+w .git README.md src .t5
+  '
+fi
+
+# The process watcher, started the same way as the runner.
+"$PODMAN" exec -d -u root "$WS" /usr/local/sbin/envctl-t5-watch
+for _ in $(seq 1 50); do
+  "$PODMAN" exec -u root "$WS" grep -q '"event": "start"' /run/envctl/t5-procs.log 2>/dev/null && break
+  sleep 0.2
+done
+"$PODMAN" exec -u root "$WS" grep -q '"event": "start"' /run/envctl/t5-procs.log \
+  || { echo "up.sh: the T5 watcher did not start" >&2; exit 1; }
+
 # --- Output ------------------------------------------------------------------
 cat <<EOT
 
 Started $WS and $PROXY (kex: $KEX_MODE, tcp-fwd: $TCP_FWD, streamlocal-fwd: $STREAMLOCAL_FWD).
 Capabilities: ${CAPS[*]}; no-new-privileges: ${SPIKE_NNP:-1}.
+T5: folder /repo (volume $REPO_VOLUME); logs /run/envctl/t5/shims.log, /run/envctl/t5-procs.log
+    and /tmp/envctl-t5-fsmonitor.log. Check with spike/check-t5.sh.
 
 Add this to ~/.ssh/config yourself (this script never edits it):
 
