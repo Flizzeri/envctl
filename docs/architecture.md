@@ -211,6 +211,17 @@ because project settings are read by the CLI as `claude`. They are
 edited from the host. Telling the CLI to ignore project settings instead
 would lose them entirely.
 
+Some programs still run as `claude`, outside the runner: the app's
+install and start scripts, a login shell started once by the app and
+once by the CLI, `ls` and `find` on the session's own transcripts, the
+CLI's built-in ripgrep listing file names, and git
+([T5](../spike/BRIDGE.md#t5-results-16-december-2026)). Apart from git
+and ripgrep they read only `claude`'s own files. Git run as `claude` in
+the agent's repository is refused by git's own ownership check, so the
+repository's config never runs as `claude`; the app and the CLI also
+switch off hooks, `fsmonitor`, transports and credential helpers on
+every call.
+
 The CLI learns each command's working directory from a temporary file the
 command writes, so the agent can point its next command at another
 folder. That is accepted: the runner still starts it as `agent`, and
@@ -303,14 +314,21 @@ not before.
 
 ## Open questions
 
-- **What the CLI runs itself.** Claude Code runs some programs outside
-  the prefix, as `claude`, git among them. On the spike's mount git
-  refuses repositories owned by `agent`, but that rests on how the mount
-  reports owners. The plan is to give `claude` a `PATH` of envctl
-  stand-ins that hand those programs to the runner, so they run as
-  `agent` like everything else. A spike test
-  ([T5](../spike/BRIDGE.md#t5-what-the-cli-runs-itself)) lists what the
-  CLI actually runs, and how, before the stand-ins are designed.
+- **The app's git features.** Because git refuses the agent's
+  repository when run as `claude`, the desktop's diff view and branch
+  name don't work in a workspace; git through the agent's Bash does.
+  Turning them back on means letting `claude`'s git read a repository
+  the agent controls, trusting the app's own overrides, or a way to run
+  the app's git as `agent` that keeps its shadow folder working. Until
+  then they stay off.
+- **Who owns files the CLI writes.** Claude Code's Edit and Write tools
+  run as `claude` and replace a file rather than write into it, so edited
+  files become `claude`'s. In the workspace that is harmless (same group,
+  group-writable). On a Linux host with a read-write bind mount,
+  `claude`'s uid maps to a subordinate uid, so the user would find edited
+  files owned by someone else. Options include an ID-mapped mount, or
+  an envctl hook after each Edit or Write that has the runner hand the
+  file back to `agent`.
 
 ## Considered, not planned
 

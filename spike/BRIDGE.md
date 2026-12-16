@@ -464,6 +464,83 @@ the canary's log is in `/tmp`, which both users can write.
 - Whether git as `claude` honoured the agent's repository config
   (canary uid 1001), or refused the repository, and what the app showed.
 
+### T5 results (16 December 2026)
+
+Two desktop sessions. The first was a resumed session whose folder was
+`/work`, which isn't a git repository; the second was new, in `/repo`.
+Both ran all their steps without an approval prompt. The logs are not
+committed.
+
+**What runs as `claude`, outside the runner:**
+
+| Started by | What | Reads |
+|---|---|---|
+| sshd, for the app | `bash -c` scripts that install, start, stop and version-check the remote server; `sftp-server` | `claude`'s home |
+| Remote server | `bash -l -i -c` once, to learn the login `PATH` and `SSH_AUTH_SOCK` | `claude`'s `.bashrc`, `/etc/profile.d` |
+| Remote server | `sh -c` with its own fixed `PATH`: `ls`, `tail`, `find` on `claude`'s transcripts, and `find . -maxdepth 3` in the session folder for its folder list | `claude`'s home; names in the session folder |
+| Remote server | git, found through the login `PATH` (so through the stand-ins), some of it inside a child started with `--write-nothing` that couldn't write the stand-in's log | the session's repository, with a shadow git folder of its own in `claude`'s home |
+| CLI | git, with about 40 overrides | the session's repository |
+| CLI | its built-in ripgrep, as `rg --files --follow --hidden <folder>`, for the `@` file list | names under the session folder, following symlinks |
+| CLI | `bash -c -l` to save a shell snapshot; `env`; `ldd --version`; a trial run of its own `rm` wrapper | `claude`'s `.bashrc`, `/etc/profile.d`, `claude`'s home |
+
+Everything else went through the runner as `agent`: the Bash calls, the
+gate on every MCP call, and the canary MCP server.
+
+**Git.**
+
+- The app treats the repository as hostile. The server's git turns off
+  `core.fsmonitor`, hooks, attribute and exclude files, every transport,
+  credential helpers and `askPass`. Its probes point `GIT_COMMON_DIR` at a
+  shadow folder in `claude`'s home. The CLI's git sets about 40 overrides
+  (every hook off, `alternateRefsCommand`, `mailmap`, `submodule.recurse`,
+  signatures, `GIT_SSH_COMMAND=false`, `GIT_PROXY_COMMAND=`), mostly
+  through `GIT_CONFIG_COUNT`.
+- **Git's ownership check refused all of it.** Replaying the server's
+  probe as `claude` in `/repo` gives "detected dubious ownership" (exit
+  128), shadow folder or not. The diff view said "Changes need a Git
+  repository. None was found for this session", and no branch name was
+  shown. The canary ran only as uid 1000, from the agent's own commands.
+- So under the two-user split the app's git features are off, and safely
+  so. Git through Bash, as `agent`, works.
+
+**The stand-in plan doesn't fit git.** Forwarding the app's git to the
+runner would run it as `agent`, but the server's probes rely on a shadow
+folder in `claude`'s home, which `agent` can't open, and on `GIT_*`
+variables that the runner drops on purpose. The other programs `claude`
+runs read only `claude`'s own files or list names, and the server's
+`sh -c` sets its own `PATH`, so stand-ins wouldn't catch those anyway.
+
+**Other findings.**
+
+- **Files the CLI's Edit tool writes become `claude`'s.** `README.md` and
+  `src/hello.txt`, created by `agent`, are now `claude:agent` 0664: the
+  tool writes a new file and renames it. In the workspace that is
+  harmless, as the group can still write. On a Linux host with a
+  read-write bind mount, `claude`'s uid maps to a subordinate uid, so the
+  host user would find edited files owned by someone else.
+- `rg --follow` runs as `claude`, so a symlink the agent plants could put
+  names of files in `claude`'s home into the `@` list. Names only, not
+  contents; the Read deny rules still apply.
+- This CLI version offered no Grep or Glob tool; the model searched with
+  `grep` and `find` through Bash, as `agent`.
+- The server asks the login shell for `SSH_AUTH_SOCK`. envctl never
+  forwards an SSH agent, so it finds none.
+
+**What T5 settles for envctl:**
+
+- No PATH stand-ins. What `claude` runs is the app's and the CLI's own
+  machinery, reading `claude`'s own files, plus git and ripgrep reading
+  the workspace.
+- Git as `claude` is refused by git itself, which needs real owners. In a
+  volume and on a Linux bind mount they are real; on the macOS `/work`
+  mount they were inconsistent but git still refused (M2). If a mount
+  ever showed the agent's files as `claude`'s, the app's own overrides
+  would be the only layer left, so the escape suite (phase 2) checks the
+  refusal on every engine. `safe.directory` can only add exceptions, so
+  it can't make the refusal stricter; envctl never sets it for `claude`.
+- Whether to turn the app's git features back on is a separate choice
+  (see the architecture's open questions).
+
 ## What "fixed" means
 
 The workspace is contained when:
