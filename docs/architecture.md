@@ -124,6 +124,9 @@ checks run again at `apply`, so what was approved is what gets mounted.
 { host = "~/.ssh", at = "/home/agent/.ssh", mode = "ro", sensitive = true }
 ```
 
+[Validation](validation.md) specifies the tiers' paths, where mounts may
+go in the container, nesting, and what `apply` checks again.
+
 `hidden` and `redacted` remove a path from the working tree, not from git
 history. When the mounted repository's history contains such a path,
 `plan` warns, names the path, and says how to purge it; the managed

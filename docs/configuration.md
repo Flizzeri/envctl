@@ -9,7 +9,7 @@ One TOML file describes one environment. envctl reads it in two stages:
 2. **Validation** checks what the file would do on this machine: resolving
    host paths, the [mount validation](architecture.md#mount-validation)
    tiers, nesting and overlap of mounts, and reserved container paths.
-   It is specified separately.
+   It is specified in [Validation](validation.md).
 
 Egress rules are parsed in the first stage: their syntax says everything
 about them, and what a host resolves to is checked by the proxy at each
