@@ -953,21 +953,31 @@ mounts = [
 
     const LIST: &[&str] = &["system", "connection", "list", "--format", "json"];
 
-    fn mac_script(shared: &[&Path], socket: &Path) -> Script {
+    /// The default connection's machine, as the real one answers: inspect
+    /// gives the socket and the config folder; the shared folders are in the
+    /// config file, which is written under the home folder.
+    fn mac_script(m: &Machine, shared: &[&Path], socket: &Path) -> Script {
         let mounts: Vec<String> = shared
             .iter()
             .map(|p| {
                 format!(
-                    r#"{{"Source":"{}","Target":"{}"}}"#,
+                    r#"{{"OriginalInput":"","ReadOnly":false,"Source":"{}","Target":"{}","Type":"virtiofs"}}"#,
                     p.display(),
                     p.display()
                 )
             })
             .collect();
+        let dir = m.home.join("machine-config");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("envctl.json"),
+            format!(r#"{{"Mounts":[{}],"Name":"envctl"}}"#, mounts.join(",")),
+        )
+        .unwrap();
         let inspect = format!(
-            r#"[{{"ConnectionInfo":{{"PodmanSocket":{{"Path":"{}"}}}},"Mounts":[{}]}}]"#,
+            r#"[{{"ConfigDir":{{"Path":"{}"}},"ConnectionInfo":{{"PodmanSocket":{{"Path":"{}"}},"PodmanPipe":null}},"Name":"envctl","SSHConfig":{{"Port":49657}},"State":"running","UserModeNetworking":true,"Rootful":false,"Rosetta":false}}]"#,
+            dir.display(),
             socket.display(),
-            mounts.join(",")
         );
         let list = r#"[{"Name":"envctl","URI":"ssh://core@127.0.0.1:1/run/user/1/podman/podman.sock","IsMachine":true,"Default":true}]"#;
         Script::podman_ok()
@@ -982,7 +992,7 @@ mounts = [
     #[test]
     fn on_macos_a_plan_inside_the_shared_folders_is_saved() {
         let m = machine("proj.toml", GOOD);
-        let s = mac_script(&[&m.home], &m.home.join("api.sock"));
+        let s = mac_script(&m, &[&m.home], &m.home.join("api.sock"));
         let r = mac(&m, &s, &["plan", "proj"]);
         assert_eq!(r.code, 0, "{}", r.err);
         assert!(env_dir(&m).join("plan.json").exists());
@@ -994,7 +1004,7 @@ mounts = [
     fn on_macos_a_bind_mount_outside_the_shared_folders_is_refused_by_name() {
         let m = machine("proj.toml", GOOD);
         let shared = m.home.join(".local");
-        let s = mac_script(&[&shared], &m.home.join("api.sock"));
+        let s = mac_script(&m, &[&shared], &m.home.join("api.sock"));
         let r = mac(&m, &s, &["plan", "proj"]);
         assert_eq!(r.code, 1, "{}", r.out);
         let code = m.home.join("code").display().to_string();
@@ -1012,12 +1022,27 @@ mounts = [
     fn on_macos_a_state_folder_outside_the_shared_folders_is_refused() {
         let m = machine("proj.toml", GOOD);
         let shared = m.home.join("code");
-        let s = mac_script(&[&shared], &m.home.join("api.sock"));
+        let s = mac_script(&m, &[&shared], &m.home.join("api.sock"));
         let r = mac(&m, &s, &["plan", "proj"]);
         assert_eq!(r.code, 1, "{}", r.out);
         assert!(r.err.contains("state folder"), "{}", r.err);
         assert!(r.err.contains("shared folders"), "{}", r.err);
+        let state = m.home.join(".local/state/envctl").display().to_string();
+        assert!(r.err.contains(&state), "{}", r.err);
+        assert!(r.err.contains("podman machine init --volume"), "{}", r.err);
+        assert!(r.err.contains("never"), "{}", r.err);
         assert!(!env_dir(&m).join("plan.json").exists());
+    }
+
+    #[test]
+    fn on_macos_a_machine_that_shares_nothing_refuses_the_state_folder() {
+        let m = machine("proj.toml", GOOD);
+        let s = mac_script(&m, &[], &m.home.join("api.sock"));
+        let r = mac(&m, &s, &["plan", "proj"]);
+        assert_eq!(r.code, 1, "{}", r.out);
+        assert!(r.err.contains("podman machine init --volume"), "{}", r.err);
+        assert!(r.err.contains("none"), "{}", r.err);
+        assert!(!env_dir(&m).exists());
     }
 
     #[test]
@@ -1046,7 +1071,7 @@ mounts = [
         let socket = "envctl = 1\nname = \"proj\"\nmounts = [{ host = \"~/api.sock\", at = \"/s\", mode = \"ro\" }]\n";
         let m = machine("proj.toml", socket);
         std::fs::write(m.home.join("api.sock"), b"").unwrap();
-        let s = mac_script(&[&m.home], &m.home.join("api.sock"));
+        let s = mac_script(&m, &[&m.home], &m.home.join("api.sock"));
         let r = mac(&m, &s, &["validate", "proj"]);
         assert_eq!(r.code, 1, "{}", r.out);
         assert!(r.err.contains("socket"), "{}", r.err);

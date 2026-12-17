@@ -5,7 +5,9 @@
 
 use crate::desired::{DMount, Desired};
 use crate::engine::{ASK_LIMIT, EngineError, Runner, ask_podman};
+use envctl_config::{FileKind, HostFs};
 use serde::Deserialize;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 /// The default connection's Podman machine.
@@ -56,13 +58,22 @@ struct Connection {
     default: bool,
 }
 
-/// What is read of `podman machine inspect`.
+/// What is read of `podman machine inspect`. Podman's output has more, which
+/// is ignored. It does not list the shared folders.
 #[derive(Deserialize)]
 struct Inspect {
+    #[serde(rename = "ConfigDir")]
+    config_dir: ConfigDir,
     #[serde(rename = "ConnectionInfo")]
     connection: ConnectionInfo,
-    #[serde(rename = "Mounts")]
-    mounts: Vec<MountInfo>,
+    #[serde(rename = "Name")]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ConfigDir {
+    #[serde(rename = "Path")]
+    path: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -77,15 +88,63 @@ struct Socket {
     path: PathBuf,
 }
 
+/// What is read of the machine's own configuration file: only the shared
+/// folders.
+#[derive(Deserialize)]
+struct MachineConfig {
+    #[serde(rename = "Mounts")]
+    mounts: Vec<MountInfo>,
+}
+
 #[derive(Deserialize)]
 struct MountInfo {
     #[serde(rename = "Source")]
     source: PathBuf,
 }
 
-/// Read the default connection's machine. Only `system connection list` and
-/// `machine inspect` are run; nothing is changed.
-pub fn machine(runner: &dyn Runner) -> Result<Machine, EngineError> {
+/// The most of the configuration file that is read.
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The shared folders, from `<ConfigDir.Path>/<Name>.json`.
+fn shared_folders(file: &Path, fs: &dyn HostFs) -> Result<Vec<PathBuf>, EngineError> {
+    let bad = |why: String| EngineError::Machine(format!("`{}` {why}", file.display()));
+    match fs.symlink_metadata(file) {
+        Ok(m) if m.kind == FileKind::File => {}
+        Ok(m) if m.kind == FileKind::Symlink => {
+            return Err(bad("is a symbolic link".into()));
+        }
+        Ok(_) => return Err(bad("is not a regular file".into())),
+        Err(e) => return Err(bad(format!("cannot be read: {e}"))),
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)
+        .and_then(|f| f.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| bad(format!("cannot be read: {e}")))?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(bad(format!("is larger than {MAX_CONFIG_BYTES} bytes")));
+    }
+    let config: MachineConfig = serde_json::from_slice(&bytes).map_err(|e| {
+        bad(format!(
+            "is not a machine configuration with a `Mounts` list ({e})"
+        ))
+    })?;
+    let mut shared = Vec::new();
+    for m in config.mounts {
+        if !m.source.is_absolute() {
+            return Err(bad(format!(
+                "has a `Mounts[].Source` that is not an absolute path: `{}`",
+                m.source.display()
+            )));
+        }
+        shared.push(m.source);
+    }
+    Ok(shared)
+}
+
+/// Read the default connection's machine: the socket from `machine inspect`,
+/// the shared folders from the machine's configuration file. Only `system
+/// connection list` and `machine inspect` are run; nothing is changed.
+pub fn machine(runner: &dyn Runner, fs: &dyn HostFs) -> Result<Machine, EngineError> {
     // Whatever goes wrong is "the machine could not be read", with the cause.
     let ask = |args: &[&str]| {
         ask_podman(runner, args, ASK_LIMIT).map_err(|e| match e {
@@ -125,16 +184,26 @@ pub fn machine(runner: &dyn Runner) -> Result<Machine, EngineError> {
             format!("`{}` is not an absolute path", socket.display()),
         ));
     }
-    let mut shared = Vec::new();
-    for m in inspected.mounts {
-        if !m.source.is_absolute() {
-            return Err(bad(
-                "`Mounts[].Source`",
-                format!("`{}` is not an absolute path", m.source.display()),
-            ));
-        }
-        shared.push(m.source);
+    if !inspected.config_dir.path.is_absolute() {
+        return Err(bad(
+            "`ConfigDir.Path`",
+            format!(
+                "`{}` is not an absolute path",
+                inspected.config_dir.path.display()
+            ),
+        ));
     }
+    if inspected.name.is_empty() || inspected.name.contains('/') {
+        return Err(bad(
+            "`Name`",
+            format!("`{}` is not a machine name", inspected.name),
+        ));
+    }
+    let file = inspected
+        .config_dir
+        .path
+        .join(format!("{}.json", inspected.name));
+    let shared = shared_folders(&file, fs)?;
     Ok(Machine {
         name: default.name,
         socket,
@@ -185,53 +254,98 @@ pub fn unreachable(
 mod tests {
     use super::*;
     use crate::testutil::{Reply, Script, sample};
+    use envctl_config::StdFs;
 
     const CONNECTIONS: &str = r#"[
     {"Name":"envctl","URI":"ssh://core@127.0.0.1:49657/run/user/503/podman/podman.sock","Identity":"/Users/a/.local/share/containers/podman/machine/machine","IsMachine":true,"Default":true,"ReadWrite":true},
     {"Name":"envctl-root","URI":"ssh://root@127.0.0.1:49657/run/podman/podman.sock","Identity":"/Users/a/.local/share/containers/podman/machine/machine","IsMachine":true,"Default":false,"ReadWrite":true}
 ]"#;
 
-    /// Trimmed from `podman machine inspect`. `Mounts` is as the machine's
-    /// own configuration file has it.
-    const INSPECT: &str = r#"[{
-  "ConfigDir": {"Path": "/Users/a/.config/containers/podman/machine/applehv"},
-  "ConnectionInfo": {
-    "PodmanSocket": {"Path": "/var/folders/xy/T/podman/envctl-api.sock"},
-    "PodmanPipe": null
-  },
+    /// `podman machine inspect`, as Podman 5.8 prints it (a real run, the
+    /// user's paths replaced). It has no `Mounts`.
+    fn inspect(config_dir: &str, name: &str) -> String {
+        format!(
+            r#"[
+ {{
+  "ConfigDir": {{"Path": "{config_dir}"}},
+  "ConnectionInfo": {{
+   "PodmanSocket": {{"Path": "/var/folders/xy/T/podman/envctl-api.sock"}},
+   "PodmanPipe": null
+  }},
   "Created": "2026-12-14T13:24:31.090932+01:00",
-  "Name": "envctl",
-  "Resources": {"CPUs": 6, "DiskSize": 100, "Memory": 2048, "USBs": []},
+  "LastUp": "0001-01-01T00:00:00Z",
+  "Name": "{name}",
+  "Resources": {{"CPUs": 6, "DiskSize": 100, "Memory": 2048, "USBs": []}},
+  "SSHConfig": {{"IdentityPath": "/Users/a/.local/share/containers/podman/machine/machine", "Port": 49657, "RemoteUsername": "core"}},
   "State": "running",
+  "UserModeNetworking": true,
   "Rootful": false,
-  "Mounts": [
-    {"OriginalInput":"","ReadOnly":false,"Source":"/Users/a/Projects","Tag":"t","Target":"/Users/a/Projects","Type":"virtiofs","VSockNumber":null},
-    {"OriginalInput":"","ReadOnly":false,"Source":"/Users/a/.local/state","Tag":"u","Target":"/Users/a/.local/state","Type":"virtiofs","VSockNumber":null}
-  ]
-}]"#;
-
-    const LIST: &[&str] = &["system", "connection", "list", "--format", "json"];
-
-    fn script() -> Script {
-        Script::new().on(LIST, Reply::Says(CONNECTIONS.into())).on(
-            &["machine", "inspect", "envctl"],
-            Reply::Says(INSPECT.into()),
+  "Rosetta": false
+ }}
+]"#
         )
     }
 
-    fn refused(s: &Script) -> String {
-        machine(s).unwrap_err().to_string()
+    /// The machine's own configuration file, trimmed to its shape.
+    fn config(sources: &[&str]) -> String {
+        let mounts: Vec<String> = sources
+            .iter()
+            .map(|s| {
+                format!(
+                    r#"{{"OriginalInput":"","ReadOnly":false,"Source":"{s}","Tag":"14a7","Target":"{s}","Type":"virtiofs","VSockNumber":null}}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"Created":"2026-12-14T13:24:31+01:00","HostUser":{{"Rootful":false,"UID":503}},"LastUp":"0001-01-01T00:00:00Z","Mounts":[{}],"Name":"envctl","Resources":{{"CPUs":6}},"Rosetta":false,"SSH":{{"Port":49657}},"Starting":false,"Swap":0,"Version":1}}"#,
+            mounts.join(",")
+        )
     }
 
-    fn with_inspect(text: &str) -> Script {
+    const LIST: &[&str] = &["system", "connection", "list", "--format", "json"];
+
+    /// A folder with `envctl.json` in it, as the machine's config folder.
+    struct Cfg {
+        dir: tempfile::TempDir,
+    }
+
+    impl Cfg {
+        fn with(text: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("envctl.json"), text).unwrap();
+            Self { dir }
+        }
+
+        fn path(&self) -> String {
+            self.dir.path().display().to_string()
+        }
+
+        fn script(&self) -> Script {
+            Script::new().on(LIST, Reply::Says(CONNECTIONS.into())).on(
+                &["machine", "inspect", "envctl"],
+                Reply::Says(inspect(&self.path(), "envctl")),
+            )
+        }
+    }
+
+    fn script_with_inspect(text: &str) -> Script {
         Script::new()
             .on(LIST, Reply::Says(CONNECTIONS.into()))
             .on(&["machine", "inspect", "envctl"], Reply::Says(text.into()))
     }
 
+    fn read(s: &Script) -> Result<Machine, EngineError> {
+        machine(s, &StdFs)
+    }
+
+    fn refused(s: &Script) -> String {
+        read(s).unwrap_err().to_string()
+    }
+
     #[test]
-    fn it_reads_the_socket_and_the_shared_folders_of_the_default_connections_machine() {
-        let m = machine(&script()).unwrap();
+    fn it_reads_the_socket_from_inspect_and_the_folders_from_the_config_file() {
+        let c = Cfg::with(&config(&["/Users/a/Projects", "/Users/a/.local/state"]));
+        let m = read(&c.script()).unwrap();
         assert_eq!(m.name, "envctl");
         assert_eq!(
             m.socket,
@@ -248,8 +362,9 @@ mod tests {
 
     #[test]
     fn it_runs_nothing_but_the_connection_list_and_the_machine_inspect() {
-        let s = script();
-        machine(&s).unwrap();
+        let c = Cfg::with(&config(&["/a"]));
+        let s = c.script();
+        read(&s).unwrap();
         assert_eq!(
             s.commands(),
             [
@@ -262,13 +377,20 @@ mod tests {
 
     #[test]
     fn the_machine_is_named_by_the_default_connection_not_the_first() {
+        let c = Cfg::with(&config(&["/a"]));
+        std::fs::rename(
+            c.dir.path().join("envctl.json"),
+            c.dir.path().join("b.json"),
+        )
+        .unwrap();
         let list = r#"[
           {"Name":"a","URI":"ssh://x","IsMachine":true,"Default":false},
           {"Name":"b","URI":"ssh://x","IsMachine":true,"Default":true}]"#;
-        let s = Script::new()
-            .on(LIST, Reply::Says(list.into()))
-            .on(&["machine", "inspect", "b"], Reply::Says(INSPECT.into()));
-        assert!(machine(&s).is_ok());
+        let s = Script::new().on(LIST, Reply::Says(list.into())).on(
+            &["machine", "inspect", "b"],
+            Reply::Says(inspect(&c.path(), "b")),
+        );
+        assert!(read(&s).is_ok());
         assert_eq!(s.commands()[1], ["machine", "inspect", "b"]);
     }
 
@@ -316,34 +438,102 @@ mod tests {
             "{e}"
         );
         let s = Script::new().on(LIST, Reply::Says(CONNECTIONS.into()));
-        assert!(machine(&s).is_err());
+        assert!(read(&s).is_err());
     }
 
     #[test]
     fn an_inspect_that_lacks_what_is_needed_is_refused() {
+        let c = Cfg::with(&config(&["/a"]));
+        let good = inspect(&c.path(), "envctl");
+        let relative_dir = inspect("rel/dir", "envctl");
+        let no_name = inspect(&c.path(), "");
+        let slash_name = inspect(&c.path(), "a/b");
+        let up_name = inspect(&c.path(), "../x");
         for bad in [
             "",
             "[]",
             "{}",
-            r#"[{"Mounts":[]}]"#,
-            r#"[{"ConnectionInfo":{"PodmanSocket":{"Path":"/s"}}}]"#,
-            r#"[{"ConnectionInfo":{"PodmanSocket":{"Path":"rel.sock"}},"Mounts":[]}]"#,
-            r#"[{"ConnectionInfo":{"PodmanSocket":{"Path":""}},"Mounts":[]}]"#,
-            r#"[{"ConnectionInfo":{"PodmanSocket":{"Path":"/s"}},"Mounts":[{"Source":"rel"}]}]"#,
-            r#"[{"ConnectionInfo":{"PodmanSocket":{"Path":"/s"}},"Mounts":[{"Source":""}]}]"#,
+            "[{}]",
+            r#"[{"Name":"envctl","ConfigDir":{"Path":"/d"}}]"#,
+            r#"[{"Name":"envctl","ConnectionInfo":{"PodmanSocket":{"Path":"/s"}}}]"#,
+            r#"[{"ConfigDir":{"Path":"/d"},"ConnectionInfo":{"PodmanSocket":{"Path":"/s"}}}]"#,
+            &good.replace("/var/folders/xy/T/podman/envctl-api.sock", "rel.sock"),
+            &good.replace("/var/folders/xy/T/podman/envctl-api.sock", ""),
+            &relative_dir,
+            &no_name,
+            &slash_name,
+            &up_name,
         ] {
-            let e = refused(&with_inspect(bad));
+            let e = refused(&script_with_inspect(bad));
             assert!(e.contains("Podman machine could not be read"), "{bad}: {e}");
         }
     }
 
+    /// The machine's config file is refused, naming the file.
+    fn config_refused(text: Option<&str>, why: &str) {
+        let c = Cfg::with("{}");
+        let file = c.dir.path().join("envctl.json");
+        std::fs::remove_file(&file).unwrap();
+        if let Some(t) = text {
+            std::fs::write(&file, t).unwrap();
+        }
+        let e = refused(&c.script());
+        assert!(e.contains("Podman machine could not be read"), "{why}: {e}");
+        assert!(e.contains(&file.display().to_string()), "{why}: {e}");
+    }
+
+    #[test]
+    fn a_missing_or_invalid_config_file_is_refused_naming_the_file() {
+        config_refused(None, "missing");
+        config_refused(Some("not json"), "invalid");
+        config_refused(Some(""), "empty");
+        config_refused(Some("[]"), "not an object");
+        config_refused(Some(r#"{"Name":"envctl"}"#), "no Mounts");
+        config_refused(Some(r#"{"Mounts":null}"#), "Mounts null");
+        config_refused(Some(r#"{"Mounts":{"Source":"/a"}}"#), "Mounts not a list");
+        config_refused(Some(r#"{"Mounts":[{"Target":"/a"}]}"#), "no Source");
+        config_refused(Some(r#"{"Mounts":[{"Source":"rel"}]}"#), "relative Source");
+        config_refused(Some(r#"{"Mounts":[{"Source":""}]}"#), "empty Source");
+    }
+
+    #[test]
+    fn a_config_file_that_is_a_symlink_a_folder_or_too_big_is_refused() {
+        let c = Cfg::with(&config(&["/a"]));
+        let file = c.dir.path().join("envctl.json");
+        let real = c.dir.path().join("real.json");
+        std::fs::rename(&file, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        let e = refused(&c.script());
+        assert!(
+            e.contains("symbolic link") && e.contains("envctl.json"),
+            "{e}"
+        );
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let e = refused(&c.script());
+        assert!(e.contains("not a regular file"), "{e}");
+
+        std::fs::remove_dir(&file).unwrap();
+        let big = format!(r#"{{"Mounts":[],"Pad":"{}"}}"#, "x".repeat(4 * 1024 * 1024));
+        std::fs::write(&file, big).unwrap();
+        let e = refused(&c.script());
+        assert!(
+            e.contains("larger than") && e.contains("envctl.json"),
+            "{e}"
+        );
+    }
+
     #[test]
     fn a_machine_that_shares_nothing_is_read_with_an_empty_list() {
-        let m = machine(&with_inspect(
-            r#"[{"ConnectionInfo":{"PodmanSocket":{"Path":"/s"}},"Mounts":[]}]"#,
-        ))
-        .unwrap();
-        assert!(m.shared.is_empty());
+        let c = Cfg::with(&config(&[]));
+        assert!(read(&c.script()).unwrap().shared.is_empty());
+    }
+
+    #[test]
+    fn nothing_else_in_the_config_file_is_read() {
+        let c = Cfg::with(r#"{"Mounts":[{"Source":"/a"}],"Surprise":{"x":[1]}}"#);
+        assert_eq!(read(&c.script()).unwrap().shared, [Path::new("/a")]);
     }
 
     fn m(shared: &[&str]) -> Machine {

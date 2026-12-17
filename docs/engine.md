@@ -39,11 +39,20 @@ only, never changed.
 - **The engine socket** is the host-side API socket
   (`ConnectionInfo.PodmanSocket.Path`). Validation gets it as an input, so
   it can refuse a mount of it instead of warning that it couldn't check.
-- **The machine's shared folders** (`Mounts[].Source`). A bind mount whose
-  resolved path is not inside one of them can't reach the container. `plan`
-  refuses it and names the folders that are shared. This is the
+- **The machine's shared folders.** `podman machine inspect` doesn't list
+  them, so envctl reads `Mounts[].Source` from the machine's own
+  configuration file, `<ConfigDir.Path>/<Name>.json`, both values taken
+  from the inspect output. It reads only that field, and refuses if the
+  file can't be read or has no `Mounts` list. A bind mount whose
+  resolved path is not inside a shared folder can't reach the container.
+  `plan` refuses it and names the folders that are shared. This is the
   [reachability check](validation.md#not-validation) that validation leaves
   to the engine.
+
+  envctl's state folder must be shared too, because the proxy's
+  allow-list, the hidden notes and the redacted copies are mounted from
+  it. Sharing a folder means recreating the machine with
+  `podman machine init --volume`; envctl tells the user and never does it.
 
 ## Names and labels
 

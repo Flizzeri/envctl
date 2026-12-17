@@ -126,7 +126,7 @@ pub enum EngineError {
         shared: String,
     },
     #[error(
-        "the state folder `{path}` is outside the Podman machine's shared folders ({shared}); refused, because the policy, keys and notes envctl keeps there would be invisible to the containers"
+        "the state folder `{path}` is outside the Podman machine's shared folders ({shared}); refused, because the proxy's allow-list, the hidden notes and the redacted copies are mounted from it. The machine must share this folder: that means recreating it with `podman machine init --volume`, which envctl never does itself"
     )]
     StateOutsideShared { path: String, shared: String },
     #[error(

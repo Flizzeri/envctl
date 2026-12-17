@@ -126,7 +126,7 @@ pub(crate) fn check_target(
     // On macOS the engine's socket is the machine's. When the machine cannot
     // be read, the answer is what it was: the connection's, if it has one.
     let machine = (ctx.platform == Platform::MacOs && env.engine == Engine::Podman)
-        .then(|| machine(ctx.runner));
+        .then(|| machine(ctx.runner, ctx.fs));
     let socket = match &machine {
         Some(Ok(m)) => Some(m.socket.clone()),
         _ => engine_socket(env.engine, ctx.runner),
