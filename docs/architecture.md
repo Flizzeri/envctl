@@ -343,7 +343,7 @@ not before.
 
 | Path | Contents |
 |---|---|
-| `crates/envctl` | CLI (`validate`, `instructions`, `redact`); planned modules, each documenting its job and rules |
+| `crates/envctl` | CLI: `validate`, `plan`, `apply`, `up`, `down`, `status` (see [The envctl command line](cli.md)); planned modules, each documenting its job and rules |
 | `crates/envctl-config` | Environment file format, validation, redaction, workspace notes |
 | `crates/envctl-egress` | Allow-list policy and proxy library |
 | `crates/egress-proxy` | Proxy binary |

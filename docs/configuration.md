@@ -1,6 +1,9 @@
 # Environment file reference
 
-One TOML file describes one environment. envctl reads it in two stages:
+One TOML file describes one environment. It lives in envctl's
+configuration folder, named after the environment; see
+[where envctl keeps its files](cli.md#where-envctl-keeps-its-files).
+envctl reads it in two stages:
 
 1. **Parsing** checks the file's shape: known keys, right types, well-formed
    values, and fields that belong together. It never touches the
