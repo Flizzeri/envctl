@@ -1,10 +1,18 @@
 //! Parsing of envctl environment files. See `docs/configuration.md`.
 
 mod error;
+mod hostfs;
 mod model;
+mod nesting;
 mod parse;
+mod protected;
+#[cfg(feature = "testing")]
+pub mod testing;
+mod tiers;
+mod validate;
 
 pub use error::{ConfigError, ConfigErrors, Position};
+pub use hostfs::{FileKind, FsError, HostFs, Identity, Meta, StdFs, contains, is_inside};
 pub use model::{
     Access, ContainerPath, Engine, EnvVarName, Environment, HostPath, Kex, Mount, Name, Network,
     Ssh, Toolchain, ValueError,
@@ -23,3 +31,8 @@ pub const MAX_ALLOW_ENTRIES: usize = 1024;
 pub fn parse(input: &str) -> Result<Environment, ConfigErrors> {
     parse::parse(input)
 }
+
+pub use protected::{Match, ProtectedLocation, credential_locations, refused_locations};
+pub use validate::{
+    HostKind, Inputs, MountCheck, Platform, ToCreate, Validated, ValidatedMount, Warning, validate,
+};
