@@ -5,11 +5,13 @@
 mod address;
 mod host;
 mod policy;
+mod proxy;
 mod refusal;
 mod rule;
 
 pub use address::{check_address, choose_address};
 pub use host::{Host, HostError};
 pub use policy::{Policy, Target};
+pub use proxy::{Dialer, Outcome, Resolver, Stream, Transfer, handle};
 pub use refusal::Refusal;
 pub use rule::{PortError, Rule, RuleError};

@@ -142,6 +142,17 @@ loopback and link-local addresses, and dials the address it checked.
 | `"example.com:22"` | Any TCP protocol to that port, through a CONNECT tunnel. No wildcard ports. |
 | `"http://example.com"` | Plain HTTP through the proxy as a forward proxy, for that host only. The host in the request URL must match the `Host` header. Downloads have no integrity protection, and `plan` says so. |
 
+A rule allows an address, reached through a name. It does not limit what
+is said to that address. Through a tunnel or a forwarded connection to an
+allowed host, the agent can ask for any other site that the same address
+serves: a CDN or a shared host answers for many names (domain fronting).
+The proxy checks the name in a plain-HTTP request against its `Host`
+header, but it forwards one connection per request without parsing the
+body, so the same connection can carry a second request that names
+another site. Closing this gap would need TLS interception, which is not
+planned; see [Read-only HTTPS](#considered-not-planned). Allow hosts that
+share an address with sites you do not trust only knowing this.
+
 Clients that do not read proxy settings are configured by envctl: a managed
 `/etc/ssh/ssh_config` sets `ProxyCommand envctl-connect %h %p`, where
 `envctl-connect` is a small static binary that opens a CONNECT tunnel; git,
