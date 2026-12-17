@@ -150,6 +150,7 @@ fn reason_phrase(status: u16) -> &'static str {
         408 => "Request Timeout",
         403 => "Forbidden",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "Error",
     }
@@ -162,16 +163,23 @@ fn one_line(s: &str) -> String {
         .collect()
 }
 
-/// Answer with an error status, close, and say what happened.
-fn refuse(client: &mut Box<dyn Stream>, method: &str, target: &str, failure: Failure) -> Outcome {
+/// Write the proxy's own error response to `client`, close its write side
+/// and describe what happened. The same format for every refusal: a one-line
+/// plain-text body, `envctl egress: refused <method> <target>: <reason>`.
+pub fn write_refusal(
+    client: &mut dyn Stream,
+    method: &str,
+    target: &str,
+    status: u16,
+    reason: &str,
+) -> Outcome {
     let method = one_line(method);
     let target = one_line(target);
-    let reason = one_line(&failure.reason);
+    let reason = one_line(reason);
     let body = format!("envctl egress: refused {method} {target}: {reason}\n");
     let response = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        failure.status,
-        reason_phrase(failure.status),
+        "HTTP/1.1 {status} {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        reason_phrase(status),
         body.len()
     );
     // The client may already be gone; there is nobody left to tell.
@@ -181,9 +189,20 @@ fn refuse(client: &mut Box<dyn Stream>, method: &str, target: &str, failure: Fai
     Outcome::Refused {
         method,
         target,
-        status: failure.status,
+        status,
         reason,
     }
+}
+
+/// Answer with an error status, close, and say what happened.
+fn refuse(client: &mut Box<dyn Stream>, method: &str, target: &str, failure: Failure) -> Outcome {
+    write_refusal(
+        &mut **client,
+        method,
+        target,
+        failure.status,
+        &failure.reason,
+    )
 }
 
 /// Resolve, check and dial. The dialled address is the one that was checked.

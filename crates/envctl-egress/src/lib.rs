@@ -12,6 +12,8 @@ mod rule;
 pub use address::{check_address, choose_address};
 pub use host::{Host, HostError};
 pub use policy::{Policy, Target};
-pub use proxy::{Dialer, Ended, Limits, Outcome, Resolver, Stream, Transfer, handle};
+pub use proxy::{
+    Dialer, Ended, Limits, Outcome, Resolver, Stream, Transfer, handle, write_refusal,
+};
 pub use refusal::Refusal;
 pub use rule::{PortError, Rule, RuleError};
