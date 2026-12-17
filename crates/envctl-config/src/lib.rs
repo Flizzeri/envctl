@@ -4,8 +4,10 @@ mod error;
 mod hostfs;
 mod model;
 mod parse;
+mod protected;
 #[cfg(feature = "testing")]
 pub mod testing;
+mod tiers;
 mod validate;
 
 pub use error::{ConfigError, ConfigErrors, Position};
@@ -29,4 +31,7 @@ pub fn parse(input: &str) -> Result<Environment, ConfigErrors> {
     parse::parse(input)
 }
 
-pub use validate::{HostKind, Inputs, MountCheck, Validated, ValidatedMount, Warning, validate};
+pub use protected::{Match, ProtectedLocation, credential_locations, refused_locations};
+pub use validate::{
+    HostKind, Inputs, MountCheck, Platform, Validated, ValidatedMount, Warning, validate,
+};

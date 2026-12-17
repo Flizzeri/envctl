@@ -2,11 +2,23 @@
 
 use envctl_config::testing::FakeFs;
 use envctl_config::{
-    ConfigError, Environment, HostKind, Inputs, MountCheck, Validated, parse, validate,
+    ConfigError, Environment, HostKind, Inputs, MountCheck, Platform, Validated, parse, validate,
 };
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+
+/// The required inputs, naming paths that do not exist on the fake host.
+fn bare() -> Inputs {
+    Inputs::new(
+        Platform::Linux,
+        "/envctl/config",
+        "/envctl/state",
+        "/envctl/ctl.sock",
+        "/envctl/env.toml",
+    )
+    .with_engine_socket("/envctl/engine.sock")
+}
 
 fn env(mounts: &[(&str, &str)]) -> Environment {
     let items: Vec<String> = mounts
@@ -32,7 +44,7 @@ fn base() -> FakeFs {
 }
 
 fn inputs() -> Inputs {
-    Inputs::new().with_home("/home/u")
+    bare().with_home("/home/u")
 }
 
 fn ok(env: &Environment, inputs: &Inputs, fs: &FakeFs) -> Validated {
@@ -48,7 +60,7 @@ fn refused(env: &Environment, inputs: &Inputs, fs: &FakeFs) -> Vec<ConfigError> 
 
 fn bind(v: &Validated, i: usize) -> (&Path, HostKind) {
     match &v.mounts[i].check {
-        MountCheck::Bind { resolved, kind } => (resolved.as_path(), *kind),
+        MountCheck::Bind { resolved, kind, .. } => (resolved.as_path(), *kind),
         other => panic!("not a checked bind: {other:?}"),
     }
 }
@@ -69,9 +81,14 @@ fn assert_one(errs: &[ConfigError], path: &str, needles: &[&str]) {
 // ---- accepted ----
 
 #[test]
-fn tilde_alone_is_home() {
-    let v = ok(&env(&[("~", "rw")]), &inputs(), &base());
-    assert_eq!(bind(&v, 0), (Path::new("/home/u"), HostKind::Directory));
+fn tilde_alone_expands_to_home_which_the_tiers_then_refuse() {
+    // Expansion is checked here; refusing the home folder is a tier rule.
+    let errs = refused(&env(&[("~", "rw")]), &inputs(), &base());
+    assert_one(
+        &errs,
+        "mounts[0].host",
+        &["`~` resolves to `/home/u`", "home folder"],
+    );
 }
 
 #[test]
@@ -84,8 +101,9 @@ fn tilde_slash_is_under_home() {
 }
 
 #[test]
-fn absolute_paths_do_not_need_home() {
-    let v = ok(&env(&[("/data/proj", "rw")]), &Inputs::new(), &base());
+fn absolute_paths_need_no_tilde_expansion() {
+    // (Without a home folder they are refused by the tiers; see validate_tiers.)
+    let v = ok(&env(&[("/data/proj", "rw")]), &inputs(), &base());
     assert_eq!(bind(&v, 0), (Path::new("/data/proj"), HostKind::Directory));
 }
 
@@ -133,36 +151,37 @@ mounts = [
 
 #[test]
 fn tilde_with_home_unset_is_refused() {
-    let errs = refused(&env(&[("~/x", "rw")]), &Inputs::new(), &base());
+    let errs = refused(&env(&[("~/x", "rw")]), &bare(), &base());
     assert_one(&errs, "mounts[0].host", &["~/x", "HOME", "not set"]);
 }
 
 #[test]
 fn tilde_with_empty_home_is_refused() {
-    let errs = refused(&env(&[("~", "rw")]), &Inputs::new().with_home(""), &base());
+    let errs = refused(&env(&[("~", "rw")]), &bare().with_home(""), &base());
     assert_one(&errs, "mounts[0].host", &["empty"]);
 }
 
 #[test]
 fn tilde_with_relative_home_is_refused() {
-    let errs = refused(
-        &env(&[("~/x", "rw")]),
-        &Inputs::new().with_home("home/u"),
-        &base(),
-    );
+    let errs = refused(&env(&[("~/x", "rw")]), &bare().with_home("home/u"), &base());
     assert_one(&errs, "mounts[0].host", &["absolute", "home/u"]);
 }
 
 #[test]
-fn each_tilde_mount_gets_its_own_error_and_absolute_ones_are_unaffected() {
+fn each_tilde_mount_gets_its_own_error() {
     let errs = refused(
         &env(&[("~/a", "rw"), ("/data/proj", "rw"), ("~", "ro")]),
-        &Inputs::new(),
+        &bare(),
         &base(),
     );
-    assert_eq!(errs.len(), 2, "{errs:?}");
+    assert_eq!(errs.len(), 3, "{errs:?}");
     assert_eq!(errs[0].path(), "mounts[0].host");
-    assert_eq!(errs[1].path(), "mounts[2].host");
+    assert!(errs[0].message().contains("uses `~`"));
+    // The absolute mount is refused by the tiers: no home, no protected locations.
+    assert_eq!(errs[1].path(), "mounts[1].host");
+    assert!(errs[1].message().contains("home folder is unknown"));
+    assert_eq!(errs[2].path(), "mounts[2].host");
+    assert!(errs[2].message().contains("uses `~`"));
 }
 
 #[test]

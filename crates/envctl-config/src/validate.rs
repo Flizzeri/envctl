@@ -11,27 +11,89 @@
 use crate::error::{ConfigError, ConfigErrors};
 use crate::hostfs::{FileKind, HostFs};
 use crate::model::{Environment, HostPath, Mount};
+use crate::tiers::{self, MountInfo};
 use std::io;
 use std::path::{Path, PathBuf};
 
 /// What validation reads besides the file and the filesystem. Everything
 /// the checks depend on is passed in; nothing is read from the process
-/// environment here. Build it with [`Inputs::new`] and the `with_*` methods.
-#[derive(Debug, Clone, Default)]
+/// environment here.
+///
+/// What a real caller always knows is required by [`Inputs::new`], so
+/// forgetting one is a compile error and not a silent loss of protection.
+/// What it may not know is optional: the home folder (`HOME` can be unset,
+/// and then every bind mount is refused), the engine socket and
+/// `XDG_RUNTIME_DIR`.
+#[derive(Debug, Clone)]
 pub struct Inputs {
-    home: Option<PathBuf>,
+    pub(crate) platform: Platform,
+    pub(crate) config_dir: PathBuf,
+    pub(crate) state_dir: PathBuf,
+    pub(crate) control_socket: PathBuf,
+    pub(crate) env_file: PathBuf,
+    pub(crate) home: Option<PathBuf>,
+    pub(crate) engine_socket: Option<PathBuf>,
+    pub(crate) xdg_runtime_dir: Option<PathBuf>,
+}
+
+/// Which set of platform rules applies. A plain input, so tests can run
+/// either set on either machine; the caller picks it from the host. There
+/// is no default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Linux,
+    MacOs,
 }
 
 impl Inputs {
-    /// No inputs set: `~` paths will be refused.
-    pub fn new() -> Self {
-        Self::default()
+    /// The required inputs: the platform, envctl's configuration folder,
+    /// its state folder (keys, known hosts, logs, approvals), its control
+    /// socket, and the path of the environment file being validated.
+    pub fn new(
+        platform: Platform,
+        config_dir: impl Into<PathBuf>,
+        state_dir: impl Into<PathBuf>,
+        control_socket: impl Into<PathBuf>,
+        env_file: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            platform,
+            config_dir: config_dir.into(),
+            state_dir: state_dir.into(),
+            control_socket: control_socket.into(),
+            env_file: env_file.into(),
+            home: None,
+            engine_socket: None,
+            xdg_runtime_dir: None,
+        }
     }
 
     /// The home folder, normally the value of `HOME`, read by the caller.
     /// An empty or relative value is kept and makes `~` paths be refused.
+    /// Without a usable home folder every bind mount is refused.
     pub fn with_home(mut self, home: impl Into<PathBuf>) -> Self {
         self.home = Some(home.into());
+        self
+    }
+
+    /// The home folder, if it is usable: set, not empty and absolute.
+    pub fn home(&self) -> Option<&Path> {
+        self.home
+            .as_deref()
+            .filter(|h| !h.as_os_str().is_empty() && h.is_absolute())
+    }
+
+    /// The configured engine's socket, as the engine reports it. Without
+    /// it validation warns that the socket could not be checked; the engine
+    /// folders are checked regardless.
+    pub fn with_engine_socket(mut self, path: impl Into<PathBuf>) -> Self {
+        self.engine_socket = Some(path.into());
+        self
+    }
+
+    /// `XDG_RUNTIME_DIR`, read by the caller.
+    pub fn with_xdg_runtime_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.xdg_runtime_dir = Some(path.into());
         self
     }
 }
@@ -48,7 +110,12 @@ pub enum HostKind {
 #[non_exhaustive]
 pub enum MountCheck {
     /// A bind mount (`rw`, `ro`): the path that will really be mounted.
-    Bind { resolved: PathBuf, kind: HostKind },
+    Bind {
+        resolved: PathBuf,
+        kind: HostKind,
+        /// Credential locations the mount covers (only with `sensitive`).
+        credentials: Vec<PathBuf>,
+    },
     /// Not checked yet: volume, hidden and redacted mounts.
     Unchecked,
 }
@@ -86,10 +153,38 @@ pub fn validate(
 ) -> Result<Validated, ConfigErrors> {
     let mut errors = Vec::new();
     let mut mounts = Vec::new();
+    let mut warnings = Vec::new();
     for (i, mount) in env.mounts.iter().enumerate() {
         let check = match mount {
-            Mount::Bind { host, .. } => match check_bind_host(host, inputs, fs) {
-                Ok(check) => check,
+            Mount::Bind {
+                host,
+                at,
+                access,
+                sensitive,
+            } => match check_bind_host(host, inputs, fs).and_then(|check| {
+                let info = MountInfo {
+                    written: host.as_str(),
+                    at: at.as_str(),
+                    access: *access,
+                    sensitive: *sensitive,
+                };
+                with_tiers(fs, inputs, check, &info)
+            }) {
+                Ok(check) => {
+                    if let MountCheck::Bind { credentials, .. } = &check
+                        && *sensitive
+                        && credentials.is_empty()
+                    {
+                        warnings.push(Warning {
+                            path: format!("mounts[{i}].sensitive"),
+                            message: format!(
+                                "`sensitive = true` but `{}` covers no credential location; remove it, so the flag does not outlive its reason",
+                                host.as_str()
+                            ),
+                        });
+                    }
+                    check
+                }
                 Err(message) => {
                     errors.push(ConfigError::new(format!("mounts[{i}].host"), None, message));
                     continue;
@@ -102,12 +197,16 @@ pub fn validate(
             check,
         });
     }
+    if inputs.engine_socket.is_none() && env.mounts.iter().any(|m| matches!(m, Mount::Bind { .. }))
+    {
+        warnings.push(Warning {
+            path: "inputs.engine_socket".into(),
+            message: "the engine's socket path is not known, so the engine's own socket could not be checked against bind mounts; the engine folders are still checked".into(),
+        });
+    }
     match ConfigErrors::from_vec(errors) {
         Some(errors) => Err(errors),
-        None => Ok(Validated {
-            mounts,
-            warnings: Vec::new(),
-        }),
+        None => Ok(Validated { mounts, warnings }),
     }
 }
 
@@ -166,7 +265,11 @@ fn check_bind_host(
         ))
     })?;
 
-    Ok(MountCheck::Bind { resolved, kind })
+    Ok(MountCheck::Bind {
+        resolved,
+        kind,
+        credentials: Vec::new(),
+    })
 }
 
 fn kind_name(kind: FileKind) -> &'static str {
@@ -232,7 +335,7 @@ fn check_text(path: &Path) -> Result<(), String> {
 
 /// A path for an error message: control characters escaped, so a hostile
 /// name cannot rewrite the terminal.
-fn shown(path: &Path) -> String {
+pub(crate) fn shown(path: &Path) -> String {
     path.to_string_lossy()
         .chars()
         .map(|c| {
@@ -243,4 +346,23 @@ fn shown(path: &Path) -> String {
             }
         })
         .collect()
+}
+
+fn with_tiers(
+    fs: &dyn HostFs,
+    inputs: &Inputs,
+    check: MountCheck,
+    info: &MountInfo<'_>,
+) -> Result<MountCheck, String> {
+    match check {
+        MountCheck::Bind { resolved, kind, .. } => {
+            let credentials = tiers::check(fs, inputs, &resolved, info)?;
+            Ok(MountCheck::Bind {
+                resolved,
+                kind,
+                credentials,
+            })
+        }
+        other => Ok(other),
+    }
 }
