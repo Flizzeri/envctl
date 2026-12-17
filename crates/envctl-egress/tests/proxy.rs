@@ -6,9 +6,11 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use envctl_egress::{Dialer, Host, Outcome, Policy, Resolver, Rule, Stream, Transfer, handle};
+use envctl_egress::{
+    Dialer, Ended, Host, Limits, Outcome, Policy, Resolver, Rule, Stream, Transfer, handle,
+};
 
 // ---- test doubles ----
 
@@ -114,9 +116,24 @@ impl Stream for Counting {
     fn shutdown_write(&self) -> io::Result<()> {
         self.inner.shutdown(std::net::Shutdown::Write)
     }
+    fn shutdown_both(&self) -> io::Result<()> {
+        self.inner.shutdown(std::net::Shutdown::Both)
+    }
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.inner.set_read_timeout(timeout)
+    }
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.inner.set_write_timeout(timeout)
+    }
 }
 
 // ---- helpers ----
+
+/// Limits long enough that the tests that are not about time never meet them.
+const LONG: Limits = Limits {
+    head: Duration::from_secs(30),
+    idle: Duration::from_secs(30),
+};
 
 /// A connected pair whose reads and writes give up after five seconds, so a
 /// wrong `handle` fails a test instead of hanging it. The limits belong to
@@ -179,7 +196,7 @@ fn exchange(
         let _ = client.write_all(&request);
         let _ = client.shutdown(std::net::Shutdown::Write);
     });
-    let outcome = handle(proxy_end, policy, resolver, dialer);
+    let outcome = handle(proxy_end, policy, resolver, dialer, LONG);
     let mut response = Vec::new();
     reader.read_to_end(&mut response).unwrap();
     writer.join().unwrap();
@@ -433,6 +450,7 @@ fn a_head_over_the_cap_is_400_and_the_proxy_stops_reading_at_the_cap() {
         &policy(&["http://example.com"]),
         &resolver,
         &dialer,
+        LONG,
     );
     let mut response = Vec::new();
     reader.read_to_end(&mut response).unwrap();
@@ -637,7 +655,7 @@ fn plain_http_is_forwarded_in_origin_form_with_hop_by_hop_headers_removed() {
     let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
 
     let (outcome, seen_upstream, seen_client) = thread::scope(|s| {
-        let proxy = s.spawn(|| handle(proxy_end, &policy, &resolver, &dialer));
+        let proxy = s.spawn(|| handle(proxy_end, &policy, &resolver, &dialer, LONG));
         let up = s.spawn(move || {
             let mut got = Vec::new();
             upstream.read_to_end(&mut got).unwrap();
@@ -665,6 +683,7 @@ fn plain_http_is_forwarded_in_origin_form_with_hop_by_hop_headers_removed() {
             address: sock("93.184.216.34:80"),
             to_upstream: FORWARDED.len() as u64,
             to_client: reply.len() as u64,
+            ended: Ended::Closed,
         })
     );
 }
@@ -677,7 +696,7 @@ fn connect_tunnels_both_ways_with_half_close_and_the_early_bytes() {
     let policy = policy(&["example.com"]);
 
     let outcome = thread::scope(|s| {
-        let proxy = s.spawn(|| handle(proxy_end, &policy, &resolver, &dialer));
+        let proxy = s.spawn(|| handle(proxy_end, &policy, &resolver, &dialer, LONG));
         // The head and the first bytes of the tunnelled protocol in one write.
         client
             .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nearly")
@@ -725,6 +744,303 @@ fn connect_tunnels_both_ways_with_half_close_and_the_early_bytes() {
             address: sock("8.8.8.8:443"),
             to_upstream: 9,
             to_client: 7,
+            ended: Ended::Closed,
         })
     );
+}
+
+// ---- time limits ----
+
+const HEAD: Duration = Duration::from_millis(500);
+const IDLE: Duration = Duration::from_millis(200);
+const SHORT: Limits = Limits {
+    head: HEAD,
+    idle: IDLE,
+};
+const MARGIN: Duration = Duration::from_secs(2);
+
+fn assert_between(elapsed: Duration, low: Duration) {
+    assert!(
+        elapsed >= low && elapsed < low + MARGIN,
+        "took {elapsed:?}, expected between {low:?} and {:?}",
+        low + MARGIN
+    );
+}
+
+fn assert_head_timeout(outcome: &Outcome, response: &[u8]) {
+    assert_refused(
+        outcome,
+        response,
+        408,
+        "-",
+        "-",
+        "did not arrive within 0.5 seconds",
+    );
+}
+
+/// Run `handle` on a client whose request is written by `send`, and time it.
+fn timed_head(
+    send: impl FnOnce(UnixStream) + Send,
+) -> (Outcome, Vec<u8>, Duration, FakeResolver, FakeDialer) {
+    let (client, proxy_end) = pair();
+    let mut reader = client.try_clone().unwrap();
+    let resolver = FakeResolver::addrs(&["1.1.1.1:443"]);
+    let (dialer, _up) = FakeDialer::upstream();
+    let policy = policy(&["example.com"]);
+    thread::scope(|s| {
+        let writer = s.spawn(move || send(client));
+        let start = Instant::now();
+        let outcome = handle(proxy_end, &policy, &resolver, &dialer, SHORT);
+        let elapsed = start.elapsed();
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).unwrap();
+        writer.join().unwrap();
+        (outcome, response, elapsed, resolver, dialer)
+    })
+}
+
+#[test]
+fn a_silent_client_gets_408_at_the_head_deadline() {
+    let (outcome, response, elapsed, resolver, dialer) = timed_head(|client| {
+        // Hold the connection open and say nothing until the proxy hangs up.
+        thread::sleep(HEAD + Duration::from_millis(700));
+        drop(client);
+    });
+    assert_head_timeout(&outcome, &response);
+    assert_between(elapsed, HEAD);
+    assert!(resolver.calls().is_empty());
+    assert!(dialer.calls().is_empty());
+}
+
+#[test]
+fn a_trickling_client_is_cut_off_at_the_deadline_not_kept_alive_by_each_byte() {
+    let request = connect("example.com:443");
+    let (outcome, response, elapsed, resolver, _dialer) = timed_head(move |mut client| {
+        for byte in request {
+            // Each byte is well inside the deadline; all of them are not.
+            if client.write_all(&[byte]).is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(60));
+        }
+    });
+    assert_head_timeout(&outcome, &response);
+    assert_between(elapsed, HEAD);
+    assert!(resolver.calls().is_empty());
+}
+
+#[test]
+fn a_head_that_completes_just_before_the_deadline_is_served() {
+    let request = connect("evil.example:443");
+    let (first, second) = request.split_at(10);
+    let (first, second) = (first.to_vec(), second.to_vec());
+    let (outcome, response, elapsed, _resolver, _dialer) = timed_head(move |mut client| {
+        client.write_all(&first).unwrap();
+        thread::sleep(HEAD - Duration::from_millis(150));
+        client.write_all(&second).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+    });
+    // Answered by the policy (403), not cut off by the deadline.
+    assert_refused(
+        &outcome,
+        &response,
+        403,
+        "CONNECT",
+        "evil.example:443",
+        "not on the allow-list",
+    );
+    assert!(elapsed < HEAD, "{elapsed:?}");
+}
+
+#[test]
+fn a_tunnel_is_not_idle_while_one_direction_still_moves() {
+    let resolver = FakeResolver::addrs(&["8.8.8.8:443"]);
+    let (dialer, mut upstream) = FakeDialer::upstream();
+    let (mut client, proxy_end) = pair();
+    let policy = policy(&["example.com"]);
+    let chunks = 14; // one every IDLE/4: 700 ms, more than 3 x IDLE
+    let outcome = thread::scope(|s| {
+        let proxy = s.spawn(|| handle(proxy_end, &policy, &resolver, &dialer, SHORT));
+        let up = s.spawn(move || {
+            for _ in 0..chunks {
+                thread::sleep(IDLE / 4);
+                upstream.write_all(b"0123456789").unwrap();
+            }
+            upstream.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut rest = Vec::new();
+            let _ = upstream.read_to_end(&mut rest);
+        });
+        client.write_all(&connect("example.com:443")).unwrap();
+        let mut ok = [0u8; 39];
+        client.read_exact(&mut ok).unwrap();
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).unwrap();
+        assert_eq!(got.len(), chunks * 10, "every byte arrived");
+        // The client has nothing more to say.
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let outcome = proxy.join().unwrap();
+        up.join().unwrap();
+        outcome
+    });
+    match outcome {
+        Outcome::Tunnelled(t) => {
+            assert_eq!(t.ended, Ended::Closed);
+            assert_eq!(t.to_client, (chunks * 10) as u64);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_silent_tunnel_ends_idle_and_both_sides_see_the_end() {
+    let resolver = FakeResolver::addrs(&["8.8.8.8:443"]);
+    let (dialer, mut upstream) = FakeDialer::upstream();
+    let (mut client, proxy_end) = pair();
+    let policy = policy(&["example.com"]);
+    let start = Instant::now();
+    let outcome = thread::scope(|s| {
+        let proxy = s.spawn(|| handle(proxy_end, &policy, &resolver, &dialer, SHORT));
+        client.write_all(&connect("example.com:443")).unwrap();
+        let mut ok = [0u8; 39];
+        client.read_exact(&mut ok).unwrap();
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
+        let mut rest = Vec::new();
+        upstream.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
+        proxy.join().unwrap()
+    });
+    assert_between(start.elapsed(), IDLE);
+    match outcome {
+        Outcome::Tunnelled(t) => {
+            assert_eq!(t.ended, Ended::Idle);
+            assert_eq!((t.to_upstream, t.to_client), (0, 0));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_silent_forwarded_request_ends_idle_too() {
+    let resolver = FakeResolver::addrs(&["93.184.216.34:80"]);
+    let (dialer, mut upstream) = FakeDialer::upstream();
+    let (mut client, proxy_end) = pair();
+    let policy = policy(&["http://example.com"]);
+    let start = Instant::now();
+    let outcome = thread::scope(|s| {
+        let proxy = s.spawn(|| handle(proxy_end, &policy, &resolver, &dialer, SHORT));
+        // Not shut down: the client keeps the connection open and says nothing.
+        client
+            .write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .unwrap();
+        upstream.read_exact(&mut [0u8; 1]).unwrap();
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
+        let mut rest = Vec::new();
+        upstream.read_to_end(&mut rest).unwrap();
+        proxy.join().unwrap()
+    });
+    assert_between(start.elapsed(), IDLE);
+    match outcome {
+        Outcome::Forwarded(t) => assert_eq!(t.ended, Ended::Idle),
+        other => panic!("{other:?}"),
+    }
+}
+
+// ---- blocked writes ----
+
+const BIG: usize = 4 * 1024 * 1024;
+
+/// Open a tunnel through `handle` and run `scenario` with the client and
+/// upstream test ends. Returns the outcome and the time from before the
+/// request was sent.
+fn tunnel_scenario(
+    scenario: impl FnOnce(&mut UnixStream, UnixStream) + Send,
+) -> (Outcome, Duration) {
+    let resolver = FakeResolver::addrs(&["8.8.8.8:443"]);
+    let (dialer, upstream) = FakeDialer::upstream();
+    let (mut client, proxy_end) = pair();
+    let policy = policy(&["example.com"]);
+    let start = Instant::now();
+    thread::scope(|s| {
+        let proxy = s.spawn(|| handle(proxy_end, &policy, &resolver, &dialer, SHORT));
+        client.write_all(&connect("example.com:443")).unwrap();
+        let mut ok = [0u8; 39];
+        client.read_exact(&mut ok).unwrap();
+        scenario(&mut client, upstream);
+        let outcome = proxy.join().unwrap();
+        (outcome, start.elapsed())
+    })
+}
+
+fn assert_idle(outcome: &Outcome, elapsed: Duration) {
+    assert_between(elapsed, IDLE);
+    match outcome {
+        Outcome::Tunnelled(t) => assert_eq!(t.ended, Ended::Idle),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_client_that_never_reads_cannot_hold_the_relay_open() {
+    let (outcome, elapsed) = tunnel_scenario(|client, mut upstream| {
+        // The client is done sending and never reads: only a write is left.
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let writer = thread::spawn(move || upstream.write_all(&vec![7u8; BIG]));
+        let result = writer.join().unwrap();
+        assert!(result.is_err(), "upstream was never able to finish writing");
+    });
+    assert_idle(&outcome, elapsed);
+}
+
+#[test]
+fn an_upstream_that_never_reads_cannot_hold_the_relay_open() {
+    let (outcome, elapsed) = tunnel_scenario(|client, upstream| {
+        // Upstream is done sending and never reads.
+        upstream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut client = client.try_clone().unwrap();
+        let writer = thread::spawn(move || client.write_all(&vec![7u8; BIG]));
+        let result = writer.join().unwrap();
+        assert!(
+            result.is_err(),
+            "the client was never able to finish writing"
+        );
+        drop(upstream);
+    });
+    assert_idle(&outcome, elapsed);
+}
+
+#[test]
+fn a_slow_reader_that_keeps_taking_bytes_is_not_idle() {
+    let size = 256 * 1024;
+    let (outcome, elapsed) = tunnel_scenario(|client, mut upstream| {
+        let writer = thread::spawn(move || {
+            upstream.write_all(&vec![7u8; size]).unwrap();
+            upstream.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut rest = Vec::new();
+            let _ = upstream.read_to_end(&mut rest);
+        });
+        let mut total = 0;
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            thread::sleep(IDLE / 4);
+            match client.read(&mut chunk).unwrap() {
+                0 => break,
+                n => total += n,
+            }
+        }
+        assert_eq!(total, size, "every byte arrived");
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        writer.join().unwrap();
+    });
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    match outcome {
+        Outcome::Tunnelled(t) => {
+            assert_eq!(t.ended, Ended::Closed);
+            assert_eq!(t.to_client, size as u64);
+        }
+        other => panic!("{other:?}"),
+    }
 }

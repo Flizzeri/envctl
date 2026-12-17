@@ -1,11 +1,13 @@
 //! The connection-handling core of the egress proxy: one client connection
-//! in, one [`Outcome`] out. No listening, no threads per connection, no
-//! timeouts: those belong to the binary. Name lookups and dialling are
-//! behind traits so the logic runs without a network.
+//! in, one [`Outcome`] out. No listening and no threads per connection:
+//! those belong to the binary. Time limits are here: a deadline for the
+//! request head and an idle limit for the relay. Name lookups and dialling
+//! are behind traits so the logic runs without a network.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
 
 use crate::address::choose_address;
 use crate::host::Host;
@@ -23,6 +25,12 @@ pub trait Stream: Read + Write + Send {
     fn try_clone(&self) -> io::Result<Box<dyn Stream>>;
     /// Close the write side only, so the peer sees end of file.
     fn shutdown_write(&self) -> io::Result<()>;
+    /// Close both directions, so every handle to the connection sees the end.
+    fn shutdown_both(&self) -> io::Result<()>;
+    /// Limit how long one read may block. `None` blocks without limit.
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+    /// Limit how long one write may block. `None` blocks without limit.
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
 }
 
 impl Stream for TcpStream {
@@ -32,6 +40,15 @@ impl Stream for TcpStream {
     fn shutdown_write(&self) -> io::Result<()> {
         self.shutdown(Shutdown::Write)
     }
+    fn shutdown_both(&self) -> io::Result<()> {
+        self.shutdown(Shutdown::Both)
+    }
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_read_timeout(self, timeout)
+    }
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_write_timeout(self, timeout)
+    }
 }
 
 impl Stream for UnixStream {
@@ -40,6 +57,15 @@ impl Stream for UnixStream {
     }
     fn shutdown_write(&self) -> io::Result<()> {
         self.shutdown(Shutdown::Write)
+    }
+    fn shutdown_both(&self) -> io::Result<()> {
+        self.shutdown(Shutdown::Both)
+    }
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        UnixStream::set_read_timeout(self, timeout)
+    }
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        UnixStream::set_write_timeout(self, timeout)
     }
 }
 
@@ -51,6 +77,25 @@ pub trait Resolver {
 /// Opens a connection to exactly the address it is given.
 pub trait Dialer {
     fn dial(&self, addr: SocketAddr) -> io::Result<Box<dyn Stream>>;
+}
+
+/// Time limits for one connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// How long the client has, from the start of the connection, to send
+    /// the whole request head. A total, not a per-read, limit.
+    pub head: Duration,
+    /// How long a relay may go without a byte moving in either direction.
+    pub idle: Duration,
+}
+
+/// Why a relay ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// Both sides finished.
+    Closed,
+    /// Nothing moved for the idle limit and the proxy closed both sides.
+    Idle,
 }
 
 /// What happened to one client connection, for the binary to log.
@@ -81,6 +126,7 @@ pub struct Transfer {
     pub address: SocketAddr,
     pub to_upstream: u64,
     pub to_client: u64,
+    pub ended: Ended,
 }
 
 /// A refusal in the making: the status to send and why.
@@ -101,6 +147,7 @@ impl Failure {
 fn reason_phrase(status: u16) -> &'static str {
     match status {
         400 => "Bad Request",
+        408 => "Request Timeout",
         403 => "Forbidden",
         502 => "Bad Gateway",
         504 => "Gateway Timeout",
@@ -168,10 +215,19 @@ pub fn handle<C: Stream + 'static>(
     policy: &Policy,
     resolver: &dyn Resolver,
     dialer: &dyn Dialer,
+    limits: Limits,
 ) -> Outcome {
+    let deadline = Instant::now() + limits.head;
     let mut client: Box<dyn Stream> = Box::new(client);
-    let (buf, head_len) = match read_head(&mut client) {
+    let (buf, head_len) = match read_head(&mut *client, deadline) {
         Ok(read) => read,
+        Err(HeadError::Timeout) => {
+            let reason = format!(
+                "the request head did not arrive within {} seconds",
+                limits.head.as_secs_f64()
+            );
+            return refuse(&mut client, "-", "-", Failure::new(408, reason));
+        }
         Err(HeadError::Client(reason)) => return Outcome::ClientError { reason },
         Err(HeadError::Bad(reason)) => {
             return refuse(&mut client, "-", "-", Failure::new(400, reason));
@@ -222,7 +278,11 @@ pub fn handle<C: Stream + 'static>(
             leftover,
             base(target, address),
             Outcome::Tunnelled,
-            (method, path),
+            Context {
+                method,
+                path,
+                idle: limits.idle,
+            },
         );
     }
 
@@ -278,8 +338,19 @@ pub fn handle<C: Stream + 'static>(
         &prefix,
         base(target, address),
         Outcome::Forwarded,
-        (method, path),
+        Context {
+            method,
+            path,
+            idle: limits.idle,
+        },
     )
+}
+
+/// What `finish` needs to know about the request.
+struct Context<'a> {
+    method: &'a str,
+    path: &'a str,
+    idle: Duration,
 }
 
 /// Relay, then say what was transferred.
@@ -290,12 +361,13 @@ fn finish(
     prefix: &[u8],
     base: Transfer,
     outcome: fn(Transfer) -> Outcome,
-    (method, path): (&str, &str),
+    Context { method, path, idle }: Context,
 ) -> Outcome {
-    match relay::relay(client, upstream, greeting, prefix) {
-        Ok((to_upstream, to_client)) => outcome(Transfer {
-            to_upstream,
-            to_client,
+    match relay::relay(client, upstream, greeting, prefix, idle) {
+        Ok(done) => outcome(Transfer {
+            to_upstream: done.to_upstream,
+            to_client: done.to_client,
+            ended: done.ended,
             ..base
         }),
         Err((mut client, e)) => refuse(
@@ -314,5 +386,6 @@ fn base(target: Target, address: SocketAddr) -> Transfer {
         address,
         to_upstream: 0,
         to_client: 0,
+        ended: Ended::Closed,
     }
 }
