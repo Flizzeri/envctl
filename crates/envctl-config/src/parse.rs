@@ -3,14 +3,15 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use envctl_egress::Rule;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use toml::Spanned;
 
 use crate::error::{ConfigError, ConfigErrors, Position};
 use crate::model::{
-    Access, AllowEntry, ContainerPath, Engine, EnvVarName, Environment, HostPath, Kex, Mount, Name,
-    Network, Ssh, Toolchain, ValueError,
+    Access, ContainerPath, Engine, EnvVarName, Environment, HostPath, Kex, Mount, Name, Network,
+    Ssh, Toolchain, ValueError,
 };
 use crate::{MAX_ALLOW_ENTRIES, MAX_INPUT_BYTES, MAX_MOUNTS, MAX_TOOLCHAINS, SCHEMA_VERSION};
 
@@ -267,7 +268,7 @@ impl Converter<'_> {
         out
     }
 
-    fn allow(&mut self, list: Option<&Items<String>>) -> Option<Vec<AllowEntry>> {
+    fn allow(&mut self, list: Option<&Items<String>>) -> Option<Vec<Rule>> {
         let Some(list) = list else {
             return Some(Vec::new());
         };
@@ -278,21 +279,27 @@ impl Converter<'_> {
         let mut out = Some(Vec::new());
         for (i, item) in list.get_ref().iter().enumerate() {
             let path = format!("network.allow[{i}]");
-            let Some(entry) = self.check(path.clone(), "allow entry", item, AllowEntry::new) else {
-                out = None;
-                continue;
+            let entry = match Rule::parse(item.get_ref()) {
+                Ok(rule) => rule,
+                Err(e) => {
+                    let msg = format!("allow entry{} is refused: {e}", quoted(item.get_ref()));
+                    self.error(path, Some(item.span()).as_ref(), msg);
+                    out = None;
+                    continue;
+                }
             };
-            if let Some(first) = seen.get(entry.as_str()) {
+            let canonical = entry.to_string();
+            if let Some(first) = seen.get(&canonical) {
                 let msg = format!(
                     "allow entry{} is a duplicate of network.allow[{first}]; \
                      each entry may appear at most once",
-                    quoted(entry.as_str())
+                    quoted(&canonical)
                 );
                 self.error(path, Some(item.span()).as_ref(), msg);
                 out = None;
                 continue;
             }
-            seen.insert(entry.as_str().to_owned(), i);
+            seen.insert(canonical, i);
             if let Some(v) = out.as_mut() {
                 v.push(entry);
             }

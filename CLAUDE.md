@@ -39,6 +39,9 @@ cargo test --workspace
 cargo deny check
 ```
 
+`just check` runs all four. Dev-side commands (the spike, checks) are
+recipes in the `justfile`; add one rather than a loose script.
+
 ## Code rules
 
 - Rust, edition 2024; `unsafe` is forbidden workspace-wide. TypeScript only

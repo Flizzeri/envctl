@@ -8,8 +8,12 @@ One TOML file describes one environment. envctl reads it in two stages:
    `envctl-config` crate implements first.
 2. **Validation** checks what the file would do on this machine: resolving
    host paths, the [mount validation](architecture.md#mount-validation)
-   tiers, nesting and overlap of mounts, reserved container paths, and
-   egress rules. It is specified separately.
+   tiers, nesting and overlap of mounts, and reserved container paths.
+   It is specified separately.
+
+Egress rules are parsed in the first stage: their syntax says everything
+about them, and what a host resolves to is checked by the proxy at each
+connection.
 
 Everything is fail-closed: anything not described here is an error, and an
 error names where it is (`mounts[2].show`, with line and column) and what
@@ -131,11 +135,46 @@ with the toolchain catalogue in phase 3.
 
 | Key | Type | Required | Rules |
 |---|---|---|---|
-| `allow` | array of strings | no, default empty | Each entry is non-empty with no whitespace or control characters, and appears at most once. |
+| `allow` | array of strings | no, default empty | Each entry is one rule, below, and appears at most once. |
 
-The rule syntax (`host`, `host:port`, `http://host`; see
-[Egress](architecture.md#egress)) is parsed in the egress-rules change, not
-here. Until then entries are kept as written.
+Every rule names a host. What the host resolves to is checked again when a
+connection is made; see [Egress](architecture.md#egress).
+
+| Rule | Allows |
+|---|---|
+| `example.com` | HTTPS: a `CONNECT` tunnel to port 443. |
+| `example.com:22` | A `CONNECT` tunnel to that port, for any TCP protocol (SSH, say). |
+| `http://example.com` | Plain HTTP to port 80, with the proxy as a forward proxy. Downloads have no integrity protection, and `plan` says so. |
+
+A host is a DNS name written in lowercase:
+
+- labels of ASCII letters, digits and `-`, 1 to 63 characters each, not
+  starting or ending with `-`, separated by `.`; 253 characters at most;
+- at least two labels, so `localhost` and other single-label names are
+  refused;
+- no trailing `.`;
+- names under `localhost` or `local` are refused: they name this machine
+  or the local network, which the proxy never reaches;
+- the last label must start with a letter, as every top-level domain
+  does. Names made of digits and dots (`127.0.0.1`, `10.1`) are refused
+  as IP addresses, and so is any other name whose last label starts with
+  a digit (`1.0x7f`, `a.0177`): resolvers read some of these as IPv4
+  addresses in hexadecimal or octal.
+
+Refused, each with a message saying why:
+
+- IP addresses, IPv4 or IPv6, in any form;
+- wildcards (`*.example.com`): name each host;
+- uppercase letters: write the name in lowercase;
+- names with non-ASCII characters: write them in their `xn--` form;
+- a port of 443 (`example.com:443`): write just `example.com`;
+- a port of 0, above 65535, with a sign or leading zeros, or a range;
+- `https://example.com`: write just `example.com`;
+- in an `http://` rule, a port, a path (even `/`), a query, a fragment or
+  a user name;
+- any other scheme.
+
+Two entries that mean the same rule are refused as a duplicate.
 
 ## SSH
 

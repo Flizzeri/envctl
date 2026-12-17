@@ -1,5 +1,6 @@
 //! The typed environment. Newtypes can only be built through their checks.
 
+use envctl_egress::Rule;
 use std::fmt;
 
 /// Why a value was refused: the rule it broke.
@@ -43,10 +44,6 @@ text_newtype!(
 text_newtype!(
     /// Dotenv variable name.
     EnvVarName
-);
-text_newtype!(
-    /// One egress allow entry, as written.
-    AllowEntry
 );
 
 fn err<T>(rule: impl Into<String>) -> Result<T, ValueError> {
@@ -155,19 +152,6 @@ impl EnvVarName {
     }
 }
 
-impl AllowEntry {
-    /// Non-empty, no whitespace or control characters.
-    pub fn new(s: &str) -> Result<Self, ValueError> {
-        if s.is_empty() {
-            return err("must not be empty");
-        }
-        if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return err("must not contain whitespace or control characters");
-        }
-        Ok(Self(s.to_owned()))
-    }
-}
-
 /// A toolchain request, `name@version`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Toolchain {
@@ -257,7 +241,7 @@ pub enum Mount {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Network {
-    pub allow: Vec<AllowEntry>,
+    pub allow: Vec<Rule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
