@@ -1,0 +1,28 @@
+# The egress proxy: one static binary on an empty image.
+# Build from the repository root:
+#   podman build -f images/egress-proxy/Containerfile -t localhost/envctl-egress-proxy:dev .
+
+FROM docker.io/library/rust:1 AS build
+WORKDIR /src
+COPY . .
+# rust-toolchain.toml picks the toolchain. The musl target matches the
+# machine the image is built on (aarch64 or x86_64), so nothing is hardcoded.
+RUN set -eu; \
+    target="$(uname -m)-unknown-linux-musl"; \
+    rustup target add "$target"; \
+    cargo build --release --locked -p egress-proxy --target "$target"; \
+    bin="target/$target/release/egress-proxy"; \
+    strip "$bin"; \
+    # Fail the build unless the binary is static: no dynamic loader and no
+    # shared library needed, since nothing else will be on the final image.
+    if readelf -lW "$bin" | grep -q INTERP || readelf -dW "$bin" 2>/dev/null | grep -q NEEDED; then \
+        echo "error: $bin is not statically linked" >&2; \
+        readelf -lW "$bin" >&2; \
+        exit 1; \
+    fi; \
+    install -D "$bin" /out/egress-proxy
+
+FROM scratch
+COPY --from=build /out/egress-proxy /egress-proxy
+USER 65532:65532
+ENTRYPOINT ["/egress-proxy"]

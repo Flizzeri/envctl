@@ -26,6 +26,14 @@ test-linux:
         docker.io/library/rust:1 \
         cargo test --workspace --locked --no-fail-fast
 
+# Build the egress proxy image.
+proxy-image:
+    podman build --file images/egress-proxy/Containerfile --tag localhost/envctl-egress-proxy:dev .
+
+# Check, with real containers, that the proxy is the only way out.
+proxy-check: proxy-image
+    test/proxy/check.sh
+
 # Format all crates.
 fmt:
     cargo fmt --all

@@ -1,0 +1,11 @@
+# Keep the build context small: the image build needs only the sources.
+target/
+**/target/
+.git/
+.claude/
+.idea/
+.vscode/
+docs/
+spike/
+test/
+*.md
