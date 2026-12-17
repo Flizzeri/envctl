@@ -91,6 +91,86 @@ impl Runner for SystemRunner {
     }
 }
 
+/// What the engine layer refused or could not do. Each says what and why.
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error(
+        "podman did not answer `{command}`: {reason}; refused, because envctl cannot check the engine"
+    )]
+    NotAnswering { command: String, reason: String },
+    #[error(
+        "cannot read the output of `{command}`: {reason}; refused, because envctl does not guess what podman reported"
+    )]
+    BadOutput { command: String, reason: String },
+    #[error(
+        "podman is not rootless (`host.security.rootless` is false); refused, because envctl drives rootless Podman only"
+    )]
+    NotRootless,
+    #[error("podman {found} is older than 5.0; refused, because envctl needs Podman 5.0 or later")]
+    TooOld { found: String },
+    #[error(
+        "the Podman machine could not be read: {0}; refused, because envctl cannot tell which folders it shares"
+    )]
+    Machine(String),
+    #[error(
+        "{what} `{path}` is not an absolute path; refused, because `ssh` may run from anywhere, with another `PATH`"
+    )]
+    NotAbsolute { what: &'static str, path: String },
+    #[error(
+        "the bind mount `{host}` at {at} resolves to `{resolved}`, which is outside the Podman machine's shared folders ({shared}); refused, because the container could not see it"
+    )]
+    MountOutsideShared {
+        at: String,
+        host: String,
+        resolved: String,
+        shared: String,
+    },
+    #[error(
+        "the state folder `{path}` is outside the Podman machine's shared folders ({shared}); refused, because the policy, keys and notes envctl keeps there would be invisible to the containers"
+    )]
+    StateOutsideShared { path: String, shared: String },
+    #[error(
+        "{kind} `{name}` exists but does not carry the labels `envctl.env={env}` and `envctl.managed=1`; refused, because envctl does not touch what it did not make"
+    )]
+    NotOurs {
+        kind: String,
+        name: String,
+        env: String,
+    },
+    #[error("{what} `{value}` is refused, because {why}")]
+    Unsafe {
+        what: &'static str,
+        value: String,
+        why: &'static str,
+    },
+    #[error("the workspace needs {0}, which was not given; refused, because envctl does not guess")]
+    MissingInput(String),
+}
+
+/// Run `podman` with `args` and return what it printed. A command that does
+/// not start, does not finish in time or fails is [`EngineError::NotAnswering`].
+pub fn ask_podman(
+    runner: &dyn Runner,
+    args: &[&str],
+    limit: Duration,
+) -> Result<Vec<u8>, EngineError> {
+    let command = format!("podman {}", args.join(" "));
+    let out = runner
+        .run("podman", args, limit)
+        .map_err(|e| EngineError::NotAnswering {
+            command: command.clone(),
+            reason: e.to_string(),
+        })?;
+    if out.success {
+        return Ok(out.stdout);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    Err(EngineError::NotAnswering {
+        command,
+        reason: format!("it failed: {}", stderr.trim()),
+    })
+}
+
 /// How long the engine gets to answer.
 pub const ASK_LIMIT: Duration = Duration::from_secs(5);
 

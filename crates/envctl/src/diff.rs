@@ -195,6 +195,19 @@ mod tests {
     }
 
     #[test]
+    fn the_volume_numbers_of_a_record_are_not_a_change() {
+        let mut have = sample();
+        have.volumes = Some(
+            [
+                ("/home/agent/.cache".to_owned(), 1),
+                ("/gone".to_owned(), 2),
+            ]
+            .into(),
+        );
+        assert!(changes(Some(&have), &sample()).is_empty());
+    }
+
+    #[test]
     fn allow_rules_added_and_removed_are_live() {
         let mut want = sample();
         want.proxy.allow = vec!["registry.npmjs.org".into(), "example.com".into()];

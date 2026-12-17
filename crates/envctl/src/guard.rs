@@ -1,0 +1,201 @@
+//! Labels guard every change: a resource with an envctl name but without
+//! the environment's labels is not touched. See "Names and labels" in
+//! `docs/engine.md`.
+
+use crate::commands::{Kind, exists, inspect};
+use crate::engine::{ASK_LIMIT, EngineError, Runner, ask_podman};
+use crate::names;
+use std::collections::BTreeMap;
+
+/// What is there under a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    Absent,
+    /// It exists and carries the environment's labels.
+    Ours,
+}
+
+/// Where `podman <kind> inspect` puts the labels.
+fn labels_at(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Network => "/labels",
+        Kind::Volume => "/Labels",
+        Kind::Secret => "/Spec/Labels",
+        Kind::Container => "/Config/Labels",
+    }
+}
+
+/// Look for the resource `name` of an environment. If it exists without
+/// both labels, refuse with [`EngineError::NotOurs`].
+pub fn check_ours(
+    runner: &dyn Runner,
+    kind: Kind,
+    env: &str,
+    name: &str,
+) -> Result<Presence, EngineError> {
+    let args = exists(kind, name);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // `exists` exits 1 for a resource that is not there. A podman that is
+    // broken is found by the next command, which would fail the same way.
+    let out = runner
+        .run("podman", &args, ASK_LIMIT)
+        .map_err(|e| EngineError::NotAnswering {
+            command: format!("podman {}", args.join(" ")),
+            reason: e.to_string(),
+        })?;
+    if !out.success {
+        return Ok(Presence::Absent);
+    }
+
+    let command = inspect(kind, name);
+    let text = ask_podman(
+        runner,
+        &command.iter().map(String::as_str).collect::<Vec<_>>(),
+        ASK_LIMIT,
+    )?;
+    let bad = |reason: String| EngineError::BadOutput {
+        command: format!("podman {}", command.join(" ")),
+        reason,
+    };
+    let value: serde_json::Value = serde_json::from_slice(&text).map_err(|e| bad(e.to_string()))?;
+    let item = match value.as_array().map(Vec::as_slice) {
+        Some([item]) if item.is_object() => item,
+        _ => return Err(bad("expected a list with one object".into())),
+    };
+    let found = match item.pointer(labels_at(kind)) {
+        None | Some(serde_json::Value::Null) => BTreeMap::new(),
+        Some(serde_json::Value::Object(map)) => map
+            .iter()
+            .map(|(k, v)| match v.as_str() {
+                Some(v) => Ok((k.as_str(), v)),
+                None => Err(bad(format!("the label `{k}` is not text"))),
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?,
+        Some(_) => return Err(bad("the labels are not an object".into())),
+    };
+    let ours = names::labels(env).iter().all(|label| {
+        label
+            .split_once('=')
+            .is_some_and(|(k, v)| found.get(k) == Some(&v))
+    });
+    if ours {
+        Ok(Presence::Ours)
+    } else {
+        Err(EngineError::NotOurs {
+            kind: kind.word().into(),
+            name: name.into(),
+            env: env.into(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{Reply, Script};
+
+    const KINDS: [Kind; 4] = [Kind::Network, Kind::Volume, Kind::Secret, Kind::Container];
+
+    /// What `podman <kind> inspect --format json` prints, with these labels
+    /// (`None`: the field is absent). The field is where Podman puts it.
+    fn inspected(kind: Kind, labels: Option<&str>) -> String {
+        let l = |key: &str| labels.map_or(String::new(), |l| format!(r#","{key}":{l}"#));
+        match kind {
+            Kind::Network => format!(r#"[{{"name":"n","driver":"bridge"{}}}]"#, l("labels")),
+            Kind::Volume => format!(r#"[{{"Name":"n","Driver":"local"{}}}]"#, l("Labels")),
+            Kind::Secret => format!(
+                r#"[{{"ID":"i","Spec":{{"Name":"n","Driver":{{"Name":"file"}}{}}}}}]"#,
+                l("Labels")
+            ),
+            Kind::Container => format!(
+                r#"[{{"Id":"i","Name":"n","Config":{{"Image":"x"{}}}}}]"#,
+                l("Labels")
+            ),
+        }
+    }
+
+    fn script(kind: Kind, labels: Option<&str>) -> Script {
+        Script::new()
+            .on(&exists(kind, "n"), Reply::Says(String::new()))
+            .on(&inspect_args(kind), Reply::Says(inspected(kind, labels)))
+    }
+
+    fn inspect_args(kind: Kind) -> Vec<String> {
+        inspect(kind, "n")
+    }
+
+    const OURS: &str = r#"{"envctl.env":"p","envctl.managed":"1","other":"x"}"#;
+
+    #[test]
+    fn a_missing_resource_is_absent_and_only_exists_was_run() {
+        for kind in KINDS {
+            let s = Script::new().on(&exists(kind, "n"), Reply::Fails(String::new()));
+            assert_eq!(check_ours(&s, kind, "p", "n").unwrap(), Presence::Absent);
+            assert_eq!(s.commands(), [exists(kind, "n")]);
+        }
+    }
+
+    #[test]
+    fn a_resource_with_both_labels_is_ours() {
+        for kind in KINDS {
+            let s = script(kind, Some(OURS));
+            assert_eq!(
+                check_ours(&s, kind, "p", "n").unwrap(),
+                Presence::Ours,
+                "{kind:?}"
+            );
+            assert_eq!(s.commands(), [exists(kind, "n"), inspect(kind, "n")]);
+        }
+    }
+
+    #[test]
+    fn a_resource_without_the_labels_is_refused_and_named() {
+        for kind in KINDS {
+            for labels in [
+                None,
+                Some("null"),
+                Some("{}"),
+                Some(r#"{"envctl.env":"p"}"#),
+                Some(r#"{"envctl.managed":"1"}"#),
+                Some(r#"{"envctl.env":"p","envctl.managed":"0"}"#),
+                Some(r#"{"envctl.env":"q","envctl.managed":"1"}"#),
+            ] {
+                let e = check_ours(&script(kind, labels), kind, "p", "n").unwrap_err();
+                assert!(
+                    matches!(e, EngineError::NotOurs { .. }),
+                    "{kind:?} {labels:?}: {e}"
+                );
+                let msg = e.to_string();
+                assert!(msg.contains(kind.word()) && msg.contains("`n`"), "{msg}");
+                assert!(msg.contains("envctl.env=p"), "{msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_resource_that_cannot_be_inspected_or_read_is_refused() {
+        let s = Script::new().on(&exists(Kind::Volume, "n"), Reply::Says(String::new()));
+        let e = check_ours(&s, Kind::Volume, "p", "n").unwrap_err();
+        assert!(matches!(e, EngineError::NotAnswering { .. }), "{e}");
+        for bad in ["", "{}", "[]", "[1]", r#"[{"Labels":{"envctl.env":1}}]"#] {
+            let s = Script::new()
+                .on(&exists(Kind::Volume, "n"), Reply::Says(String::new()))
+                .on(&inspect_args(Kind::Volume), Reply::Says(bad.into()));
+            let e = check_ours(&s, Kind::Volume, "p", "n").unwrap_err();
+            assert!(
+                matches!(
+                    e,
+                    EngineError::BadOutput { .. } | EngineError::NotOurs { .. }
+                ),
+                "{bad}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn podman_not_answering_to_exists_is_refused() {
+        let s = Script::new().on(&exists(Kind::Volume, "n"), Reply::TimedOut);
+        let e = check_ours(&s, Kind::Volume, "p", "n").unwrap_err();
+        assert!(matches!(e, EngineError::NotAnswering { .. }), "{e}");
+    }
+}

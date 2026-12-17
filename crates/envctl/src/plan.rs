@@ -3,9 +3,11 @@
 //! "`envctl plan <name>`" in `docs/cli.md`.
 
 use crate::cli::PlanArgs;
-use crate::desired::{AccessName, DMount, Desired, ToCreate};
+use crate::desired::{AccessName, DMount, Desired, KindName, ToCreate};
 use crate::diff::{self, Change, Cost};
 use crate::envfile::Target;
+use crate::machine::unreachable;
+use crate::preflight::preflight;
 use crate::report::{ErrorItem, WarningItem, write_errors};
 use crate::run::{Context, check_target};
 use crate::sshcfg::{self, IncludeCheck};
@@ -98,6 +100,39 @@ fn refused(path: &str, e: impl std::fmt::Display) -> Vec<ErrorItem> {
     vec![ErrorItem::refused(path, e)]
 }
 
+/// Every mount at `<rw folder>/.claude`: envctl mounts that path itself.
+fn claude_conflicts(desired: &Desired) -> Vec<ErrorItem> {
+    let claude_paths: Vec<String> = desired
+        .workspace
+        .mounts
+        .iter()
+        .filter_map(|m| match m {
+            DMount::Bind {
+                at,
+                access: AccessName::Rw,
+                kind: KindName::Directory,
+                ..
+            } => Some(format!("{}/.claude", at.trim_end_matches('/'))),
+            _ => None,
+        })
+        .collect();
+    desired
+        .workspace
+        .mounts
+        .iter()
+        .filter(|m| claude_paths.iter().any(|p| p == m.at()))
+        .map(|m| {
+            ErrorItem::refused(
+                &format!("mount at {}", m.at()),
+                format!(
+                    "the mount at `{}` is refused: envctl mounts that path itself, read-only, so the agent cannot change the project's settings",
+                    m.at()
+                ),
+            )
+        })
+        .collect()
+}
+
 /// Work out the plan and save it, or say what was refused.
 fn build(name_arg: &str, ctx: &Context<'_>) -> Result<PlanReport, Vec<ErrorItem>> {
     // Only names: a path has no meaning to `apply`, which uses the saved plan.
@@ -116,6 +151,23 @@ fn build(name_arg: &str, ctx: &Context<'_>) -> Result<PlanReport, Vec<ErrorItem>
     }
     let desired = Desired::build(&checked.env, &checked.validated);
     let name = name.as_str();
+
+    let conflicts = claude_conflicts(&desired);
+    if !conflicts.is_empty() {
+        return Err(conflicts);
+    }
+    // Only now is the engine asked, and nothing is written before it answers.
+    preflight(ctx.runner).map_err(|e| refused("podman", e))?;
+    if let Some(machine) = &checked.machine {
+        let machine = machine.as_ref().map_err(|e| refused("podman machine", e))?;
+        let outside = unreachable(machine, &desired, &checked.dirs.state);
+        if !outside.is_empty() {
+            return Err(outside
+                .iter()
+                .map(|(path, e)| ErrorItem::refused(path, e))
+                .collect());
+        }
+    }
 
     let store = store::open(&checked.dirs.state, name, ctx.uid).map_err(|e| refused("state", e))?;
     let applied = store
@@ -346,14 +398,17 @@ impl PlanReport {
 #[cfg(test)]
 mod tests {
     use crate::desired::Desired;
-    use crate::testutil::{GOOD, Machine, NO_ENGINE, Ran, go, machine};
+    use crate::testutil::{
+        GOOD, INFO, Machine, NO_ENGINE, Ran, Reply, Script, go, go_on, info_json, machine,
+    };
+    use envctl_config::Platform;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn plan(m: &Machine, extra: &[&str]) -> Ran {
         let mut args = vec!["plan", "proj"];
         args.extend_from_slice(extra);
-        go(m, &NO_ENGINE, &args)
+        go(m, &Script::podman_ok(), &args)
     }
 
     fn env_dir(m: &Machine) -> PathBuf {
@@ -691,6 +746,243 @@ mod tests {
             r.err
         );
         assert!(!env_dir(&m).join("plan.json").exists());
+    }
+
+    // ---- the preflight ----
+
+    fn refused_before_the_store(m: &Machine, r: &Ran, words: &[&str]) {
+        assert_eq!(r.code, 1, "{}", r.out);
+        assert_eq!(r.out, "");
+        for w in words {
+            assert!(r.err.contains(w), "{w}: {}", r.err);
+        }
+        assert!(!env_dir(m).exists(), "the store was opened");
+    }
+
+    #[test]
+    fn plan_refuses_when_podman_does_not_answer_and_saves_nothing() {
+        let m = machine("proj.toml", GOOD);
+        let r = go(&m, &NO_ENGINE, &["plan", "proj"]);
+        refused_before_the_store(&m, &r, &["podman info", "did not answer"]);
+        let s = Script::new().on(INFO, Reply::Fails("no connection".into()));
+        let r = go(&m, &s, &["plan", "proj"]);
+        refused_before_the_store(&m, &r, &["no connection"]);
+    }
+
+    #[test]
+    fn plan_refuses_unreadable_info_rootful_and_old_podman() {
+        let m = machine("proj.toml", GOOD);
+        for (info, words) in [
+            ("not json".to_owned(), "cannot read the output"),
+            (info_json(false, "5.8.11"), "not rootless"),
+            (info_json(true, "4.9.3"), "older than 5.0"),
+        ] {
+            let s = Script::new().on(INFO, Reply::Says(info));
+            let r = go(&m, &s, &["plan", "proj"]);
+            refused_before_the_store(&m, &r, &[words]);
+        }
+    }
+
+    #[test]
+    fn a_refusal_by_the_preflight_is_in_the_json_and_leaves_an_old_plan_alone() {
+        let m = machine("proj.toml", GOOD);
+        plan(&m, &[]);
+        let before = std::fs::read(env_dir(&m).join("plan.json")).unwrap();
+        let s = Script::new().on(INFO, Reply::Says(info_json(false, "5.8.11")));
+        let r = go(&m, &s, &["plan", "proj", "--json"]);
+        assert_eq!(r.code, 1);
+        let v = json(&r);
+        assert_eq!(v["ok"], false);
+        assert!(
+            v["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not rootless")
+        );
+        assert_eq!(
+            std::fs::read(env_dir(&m).join("plan.json")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn validate_does_not_run_the_preflight() {
+        let m = machine("proj.toml", GOOD);
+        let s = Script::new();
+        let r = go(&m, &s, &["validate", "proj"]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(
+            s.commands().iter().all(|c| c[0] != "info"),
+            "{:?}",
+            s.commands()
+        );
+    }
+
+    #[test]
+    fn the_preflight_runs_after_validation() {
+        let m = machine("proj.toml", "envctl = 1\nname = \"proj\"\nbogus = 1\n");
+        let s = Script::podman_ok();
+        let r = go(&m, &s, &["plan", "proj"]);
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("bogus"), "{}", r.err);
+        assert!(
+            s.commands().iter().all(|c| c[0] != "info"),
+            "{:?}",
+            s.commands()
+        );
+    }
+
+    // ---- the project's .claude ----
+
+    const WITH_CLAUDE: &str = r#"
+envctl = 1
+name = "proj"
+mounts = [
+  { host = "~/code", at = "/work", mode = "rw" },
+  { at = "/work/.claude", mode = "volume" },
+]
+"#;
+
+    #[test]
+    fn a_mount_at_the_projects_dot_claude_is_refused() {
+        let m = machine("proj.toml", WITH_CLAUDE);
+        let r = go(&m, &Script::podman_ok(), &["plan", "proj"]);
+        assert_eq!(r.code, 1, "{}", r.out);
+        assert!(r.err.contains("/work/.claude"), "{}", r.err);
+        assert!(
+            r.err.contains("envctl mounts that path itself"),
+            "{}",
+            r.err
+        );
+        assert!(!env_dir(&m).exists());
+    }
+
+    #[test]
+    fn dot_claude_under_a_read_only_folder_or_elsewhere_is_allowed() {
+        for text in [
+            "envctl = 1\nname = \"proj\"\nmounts = [{ host = \"~/code\", at = \"/work\", mode = \"ro\" }, { at = \"/work/.claude\", mode = \"volume\" }]\n",
+            "envctl = 1\nname = \"proj\"\nmounts = [{ host = \"~/code\", at = \"/work\", mode = \"rw\" }, { at = \"/home/agent/.claude\", mode = \"volume\" }]\n",
+        ] {
+            let m = machine("proj.toml", text);
+            let r = plan(&m, &[]);
+            assert_eq!(r.code, 0, "{text}: {}", r.err);
+        }
+    }
+
+    // ---- the Podman machine, on macOS ----
+
+    const LIST: &[&str] = &["system", "connection", "list", "--format", "json"];
+
+    fn mac_script(shared: &[&Path], socket: &Path) -> Script {
+        let mounts: Vec<String> = shared
+            .iter()
+            .map(|p| {
+                format!(
+                    r#"{{"Source":"{}","Target":"{}"}}"#,
+                    p.display(),
+                    p.display()
+                )
+            })
+            .collect();
+        let inspect = format!(
+            r#"[{{"ConnectionInfo":{{"PodmanSocket":{{"Path":"{}"}}}},"Mounts":[{}]}}]"#,
+            socket.display(),
+            mounts.join(",")
+        );
+        let list = r#"[{"Name":"envctl","URI":"ssh://core@127.0.0.1:1/run/user/1/podman/podman.sock","IsMachine":true,"Default":true}]"#;
+        Script::podman_ok()
+            .on(LIST, Reply::Says(list.into()))
+            .on(&["machine", "inspect", "envctl"], Reply::Says(inspect))
+    }
+
+    fn mac(m: &Machine, s: &Script, args: &[&str]) -> Ran {
+        go_on(Platform::MacOs, m, s, args)
+    }
+
+    #[test]
+    fn on_macos_a_plan_inside_the_shared_folders_is_saved() {
+        let m = machine("proj.toml", GOOD);
+        let s = mac_script(&[&m.home], &m.home.join("api.sock"));
+        let r = mac(&m, &s, &["plan", "proj"]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(env_dir(&m).join("plan.json").exists());
+        // The socket came from the machine, so validation has nothing to warn of.
+        assert!(!r.out.contains("inputs.engine_socket"), "{}", r.out);
+    }
+
+    #[test]
+    fn on_macos_a_bind_mount_outside_the_shared_folders_is_refused_by_name() {
+        let m = machine("proj.toml", GOOD);
+        let shared = m.home.join(".local");
+        let s = mac_script(&[&shared], &m.home.join("api.sock"));
+        let r = mac(&m, &s, &["plan", "proj"]);
+        assert_eq!(r.code, 1, "{}", r.out);
+        let code = m.home.join("code").display().to_string();
+        assert!(
+            r.err.contains("~/code") && r.err.contains("/work"),
+            "{}",
+            r.err
+        );
+        assert!(r.err.contains(&code), "{}", r.err);
+        assert!(r.err.contains(&shared.display().to_string()), "{}", r.err);
+        assert!(!env_dir(&m).join("plan.json").exists());
+    }
+
+    #[test]
+    fn on_macos_a_state_folder_outside_the_shared_folders_is_refused() {
+        let m = machine("proj.toml", GOOD);
+        let shared = m.home.join("code");
+        let s = mac_script(&[&shared], &m.home.join("api.sock"));
+        let r = mac(&m, &s, &["plan", "proj"]);
+        assert_eq!(r.code, 1, "{}", r.out);
+        assert!(r.err.contains("state folder"), "{}", r.err);
+        assert!(r.err.contains("shared folders"), "{}", r.err);
+        assert!(!env_dir(&m).join("plan.json").exists());
+    }
+
+    #[test]
+    fn on_macos_a_machine_that_cannot_be_read_stops_plan_but_only_warns_in_validate() {
+        let m = machine("proj.toml", GOOD);
+        let list = r#"[{"Name":"envctl","URI":"ssh://x","IsMachine":true,"Default":true}]"#;
+        let s = Script::podman_ok()
+            .on(LIST, Reply::Says(list.into()))
+            .on(&["machine", "inspect"], Reply::Fails("no such vm".into()));
+        let r = mac(&m, &s, &["plan", "proj"]);
+        assert_eq!(r.code, 1, "{}", r.out);
+        assert!(
+            r.err.contains("Podman machine could not be read"),
+            "{}",
+            r.err
+        );
+        assert!(r.err.contains("no such vm"), "{}", r.err);
+        assert!(!env_dir(&m).exists());
+        let r = mac(&m, &s, &["validate", "proj"]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(r.out.contains("inputs.engine_socket"), "{}", r.out);
+    }
+
+    #[test]
+    fn on_macos_the_machines_socket_is_what_validation_refuses_to_mount() {
+        let socket = "envctl = 1\nname = \"proj\"\nmounts = [{ host = \"~/api.sock\", at = \"/s\", mode = \"ro\" }]\n";
+        let m = machine("proj.toml", socket);
+        std::fs::write(m.home.join("api.sock"), b"").unwrap();
+        let s = mac_script(&[&m.home], &m.home.join("api.sock"));
+        let r = mac(&m, &s, &["validate", "proj"]);
+        assert_eq!(r.code, 1, "{}", r.out);
+        assert!(r.err.contains("socket"), "{}", r.err);
+    }
+
+    #[test]
+    fn on_linux_no_machine_is_read() {
+        let m = machine("proj.toml", GOOD);
+        let s = Script::podman_ok();
+        let r = go(&m, &s, &["plan", "proj"]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(
+            s.commands().iter().all(|c| c[0] != "machine"),
+            "{:?}",
+            s.commands()
+        );
     }
 
     #[test]

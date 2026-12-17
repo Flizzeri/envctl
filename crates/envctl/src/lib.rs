@@ -1,15 +1,22 @@
 //! The envctl command line. See `docs/cli.md`.
 
 pub mod cli;
+pub mod commands;
 pub mod desired;
 pub mod diff;
 pub mod dirs;
 pub mod engine;
 pub mod envfile;
+pub mod guard;
+pub mod machine;
+pub mod names;
 pub mod plan;
+pub mod preflight;
 pub mod report;
 pub mod run;
 pub mod sshcfg;
+pub mod sshentry;
 pub mod store;
 #[cfg(test)]
 mod testutil;
+pub mod volumes;

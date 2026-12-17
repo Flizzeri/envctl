@@ -4,12 +4,12 @@
 
 use envctl_config::{Access, Environment, HostKind, Mount, MountCheck, Validated};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// The version of the saved documents.
 pub const SCHEMA: u32 = 1;
 
-/// The workspace image. The only place that names it.
-pub const WORKSPACE_IMAGE: &str = "localhost/envctl-workspace:dev";
+pub use crate::names::WORKSPACE_IMAGE;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,6 +22,11 @@ pub struct Desired {
     /// Host mount points `apply` will create, in mount order.
     pub to_create: Vec<ToCreate>,
     pub ssh: SshEntry,
+    /// The number of each `volume` mount's volume, by its `at`: every one
+    /// ever given, including those whose `at` is gone and whose volume is
+    /// kept. Only `apply` sets it; a plan leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volumes: Option<BTreeMap<String, u32>>,
 }
 
 /// Plan refuses Docker, so a desired environment can only be Podman's.
@@ -227,6 +232,7 @@ impl Desired {
             ssh: SshEntry {
                 alias: format!("envctl-{}", env.name.as_str()),
             },
+            volumes: None,
         }
     }
 }
@@ -257,6 +263,31 @@ mod tests {
         assert_eq!(v["workspace"]["mounts"][3]["type"], "volume");
         assert_eq!(v["to_create"][0]["kind"], "directory");
         assert_eq!(v["ssh"]["alias"], "envctl-proj");
+    }
+
+    #[test]
+    fn a_plan_leaves_the_volume_numbers_out_and_a_record_keeps_them() {
+        let d = sample();
+        assert!(d.volumes.is_none());
+        let v = serde_json::to_value(&d).unwrap();
+        assert!(v.get("volumes").is_none(), "{v}");
+        let mut d = sample();
+        d.volumes = Some([("/home/agent/.cache".to_owned(), 1)].into());
+        let text = serde_json::to_string(&d).unwrap();
+        assert!(
+            text.contains(r#""volumes":{"/home/agent/.cache":1}"#),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Desired>(&text).unwrap(), d);
+    }
+
+    #[test]
+    fn a_record_without_volume_numbers_still_reads() {
+        let text = serde_json::to_string(&sample()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Desired>(&text).unwrap().volumes,
+            None
+        );
     }
 
     #[test]

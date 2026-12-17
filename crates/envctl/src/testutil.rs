@@ -28,6 +28,100 @@ impl Runner for FakeRunner {
     }
 }
 
+/// What a [`Script`] answers to a command line.
+#[derive(Debug, Clone)]
+pub enum Reply {
+    /// Success, with this on stdout.
+    Says(String),
+    /// A non-zero exit, with this on stderr.
+    Fails(String),
+    /// It did not finish in time.
+    TimedOut,
+}
+
+/// A fake runner that answers by the start of the arguments, and records
+/// every command it was asked to run. A command nobody scripted times out,
+/// as if there were no engine.
+#[derive(Default)]
+pub struct Script {
+    replies: Vec<(Vec<String>, Reply)>,
+    pub calls: std::cell::RefCell<Vec<(String, Vec<String>, Duration)>>,
+}
+
+impl Script {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Answer commands whose arguments start with `prefix`.
+    pub fn on<S: AsRef<str>>(mut self, prefix: &[S], reply: Reply) -> Self {
+        let prefix = prefix.iter().map(|a| a.as_ref().to_owned()).collect();
+        self.replies.push((prefix, reply));
+        self
+    }
+
+    /// A rootless Podman 5 that answers `podman info`.
+    pub fn podman_ok() -> Self {
+        Self::new().on(INFO, Reply::Says(info_json(true, "5.8.11")))
+    }
+
+    pub fn commands(&self) -> Vec<Vec<String>> {
+        self.calls.borrow().iter().map(|c| c.1.clone()).collect()
+    }
+}
+
+impl Runner for Script {
+    fn run(&self, program: &str, args: &[&str], limit: Duration) -> Result<Output, RunError> {
+        self.calls.borrow_mut().push((
+            program.to_owned(),
+            args.iter().map(|a| (*a).to_owned()).collect(),
+            limit,
+        ));
+        let found = self.replies.iter().find(|(prefix, _)| {
+            prefix.len() <= args.len() && prefix.iter().zip(args).all(|(p, a)| p == a)
+        });
+        match found.map(|(_, r)| r) {
+            Some(Reply::Says(out)) => Ok(Output {
+                stdout: out.clone().into_bytes(),
+                stderr: vec![],
+                success: true,
+            }),
+            Some(Reply::Fails(err)) => Ok(Output {
+                stdout: vec![],
+                stderr: err.clone().into_bytes(),
+                success: false,
+            }),
+            Some(Reply::TimedOut) | None => Err(RunError::TimedOut),
+        }
+    }
+}
+
+/// The arguments of the preflight.
+pub const INFO: &[&str] = &["info", "--format", "json"];
+
+/// `podman info --format json`, trimmed to what is read plus a few fields
+/// around it, as real Podman 5.8 prints it.
+pub fn info_json(rootless: bool, version: &str) -> String {
+    format!(
+        r#"{{
+  "host": {{
+    "arch": "amd64",
+    "security": {{
+      "apparmorEnabled": false,
+      "rootless": {rootless},
+      "seccompEnabled": true,
+      "selinuxEnabled": true
+    }}
+  }},
+  "version": {{
+    "APIVersion": "{version}",
+    "Version": "{version}",
+    "Os": "linux"
+  }}
+}}"#
+    )
+}
+
 /// A home folder in a temp directory, with envctl's configuration folder
 /// (mode 0700) holding `environments/<name>.toml`, and a `code` folder.
 pub struct Machine {
@@ -57,6 +151,11 @@ pub struct Ran {
 }
 
 pub fn go(m: &Machine, runner: &dyn Runner, args: &[&str]) -> Ran {
+    go_on(Platform::Linux, m, runner, args)
+}
+
+/// Like [`go`], as if on another platform.
+pub fn go_on(platform: Platform, m: &Machine, runner: &dyn Runner, args: &[&str]) -> Ran {
     let cli = Cli::try_parse_from(std::iter::once("envctl").chain(args.iter().copied())).unwrap();
     let uid = std::fs::metadata(&m.home).unwrap().uid();
     let ctx = Context {
@@ -65,7 +164,8 @@ pub fn go(m: &Machine, runner: &dyn Runner, args: &[&str]) -> Ran {
             ..EnvVars::default()
         },
         uid,
-        platform: Platform::Linux,
+        platform,
+        podman: None,
         runner,
         fs: &StdFs,
     };
@@ -134,6 +234,7 @@ pub fn sample() -> Desired {
         ssh: SshEntry {
             alias: "envctl-proj".into(),
         },
+        volumes: None,
     }
 }
 

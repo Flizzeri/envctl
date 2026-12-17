@@ -3,10 +3,11 @@
 
 use crate::cli::{Cli, Command, ValidateArgs};
 use crate::dirs::{Dirs, EnvVars, check_folder};
-use crate::engine::{Runner, engine_socket};
+use crate::engine::{EngineError, Runner, engine_socket};
 use crate::envfile::{EnvFile, Target};
+use crate::machine::{Machine, machine};
 use crate::report::{ErrorItem, Report};
-use envctl_config::{Environment, HostFs, Inputs, Platform, Validated};
+use envctl_config::{Engine, Environment, HostFs, Inputs, Platform, Validated};
 use std::io::{self, Write};
 
 /// Everything a command reads from the machine, passed in.
@@ -15,6 +16,9 @@ pub struct Context<'a> {
     /// The current user's id, for the owner check on envctl's folders.
     pub uid: u32,
     pub platform: Platform,
+    /// The full path of `podman`, found on `PATH` by `main`; `None` when
+    /// there is none. The SSH entry needs it.
+    pub podman: Option<std::path::PathBuf>,
     pub runner: &'a dyn Runner,
     pub fs: &'a dyn HostFs,
 }
@@ -71,6 +75,9 @@ pub(crate) struct Checked {
     pub env: Environment,
     pub validated: Validated,
     pub dirs: Dirs,
+    /// On macOS with Podman: the machine, or why it could not be read.
+    /// `None` everywhere else.
+    pub machine: Option<Result<Machine, EngineError>>,
 }
 
 /// Both stages, on this machine, for what the user typed: a name or a
@@ -116,7 +123,15 @@ pub(crate) fn check_target(
     if let Some(runtime) = &dirs.runtime_dir {
         inputs = inputs.with_xdg_runtime_dir(runtime);
     }
-    if let Some(socket) = engine_socket(env.engine, ctx.runner) {
+    // On macOS the engine's socket is the machine's. When the machine cannot
+    // be read, the answer is what it was: the connection's, if it has one.
+    let machine = (ctx.platform == Platform::MacOs && env.engine == Engine::Podman)
+        .then(|| machine(ctx.runner));
+    let socket = match &machine {
+        Some(Ok(m)) => Some(m.socket.clone()),
+        _ => engine_socket(env.engine, ctx.runner),
+    };
+    if let Some(socket) = socket {
         inputs = inputs.with_engine_socket(socket);
     }
     let validated = envctl_config::validate(&env, &inputs, ctx.fs).map_err(|errors| {
@@ -130,6 +145,7 @@ pub(crate) fn check_target(
         env,
         validated,
         dirs,
+        machine,
     })
 }
 
@@ -335,6 +351,7 @@ mod tests {
             vars: EnvVars::default(),
             uid: 0,
             platform: Platform::Linux,
+            podman: None,
             runner: &NO_ENGINE,
             fs: &StdFs,
         };
