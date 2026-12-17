@@ -34,6 +34,15 @@ folders and refuses to go on if either is:
 
 Someone who can write there can rewrite an environment's limits.
 
+The same check applies to the `environments` folder. An environment file
+found by name is refused when it is:
+- owned by another user;
+- writable by group or others;
+- a symbolic link;
+- not a regular file.
+
+A file given by path to `validate` is only read, so it is not held to this.
+
 **Environment files.** These live in the configuration folder, named after
 the environment: `myproject.toml` holds `name = "myproject"`. A file whose
 `name` differs from its file name is refused.

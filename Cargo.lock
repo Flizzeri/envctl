@@ -124,6 +124,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "envctl"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "envctl-config",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "envctl-config"
 version = "0.1.0"
 dependencies = [
