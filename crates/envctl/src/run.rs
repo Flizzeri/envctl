@@ -6,7 +6,7 @@ use crate::dirs::{Dirs, EnvVars, check_folder};
 use crate::engine::{Runner, engine_socket};
 use crate::envfile::{EnvFile, Target};
 use crate::report::{ErrorItem, Report};
-use envctl_config::{HostFs, Inputs, Platform, Validated};
+use envctl_config::{Environment, HostFs, Inputs, Platform, Validated};
 use std::io::{self, Write};
 
 /// Everything a command reads from the machine, passed in.
@@ -36,6 +36,7 @@ pub fn platform_for_os(os: &str) -> std::result::Result<Platform, String> {
 pub fn run(cli: &Cli, ctx: &Context<'_>, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let written = match &cli.command {
         Command::Validate(args) => validate(args, ctx, out, err),
+        Command::Plan(args) => crate::plan::run(args, ctx, out, err),
         other => writeln!(err, "envctl {}: not implemented yet", other.name()).map(|()| 1),
     };
     // If the output itself cannot be written (a closed pipe), there is
@@ -51,7 +52,10 @@ fn validate(
     err: &mut dyn Write,
 ) -> io::Result<u8> {
     let (report, name) = match check(&args.target, ctx) {
-        Ok((v, name)) => (Report::accepted(&v), Some(name)),
+        Ok(c) => (
+            Report::accepted(&c.validated),
+            Some(c.env.name.as_str().to_owned()),
+        ),
         Err(errors) => (Report::refused(errors), None),
     };
     if args.json {
@@ -62,11 +66,26 @@ fn validate(
     Ok(u8::from(!report.ok))
 }
 
-/// Both stages, on this machine. The errors are everything refused.
-fn check(
-    target: &str,
+/// What both stages found, with where envctl's folders are.
+pub(crate) struct Checked {
+    pub env: Environment,
+    pub validated: Validated,
+    pub dirs: Dirs,
+}
+
+/// Both stages, on this machine, for what the user typed: a name or a
+/// path. The errors are everything refused.
+fn check(target: &str, ctx: &Context<'_>) -> std::result::Result<Checked, Vec<ErrorItem>> {
+    let target =
+        Target::classify(target).map_err(|e| vec![ErrorItem::refused("environment", &e)])?;
+    check_target(&target, ctx)
+}
+
+/// Both stages for a resolved target.
+pub(crate) fn check_target(
+    target: &Target,
     ctx: &Context<'_>,
-) -> std::result::Result<(Validated, String), Vec<ErrorItem>> {
+) -> std::result::Result<Checked, Vec<ErrorItem>> {
     let one = |path: &str, e: &dyn std::fmt::Display| vec![ErrorItem::refused(path, e)];
 
     let dirs = Dirs::resolve(&ctx.vars).map_err(|e| one("HOME", &e))?;
@@ -76,8 +95,7 @@ fn check(
         .map_err(|e| one("config_dir", &e))?;
     check_folder(&dirs.state, "state folder", ctx.uid).map_err(|e| one("state_dir", &e))?;
 
-    let target = Target::classify(target).map_err(|e| one("environment", &e))?;
-    let file = EnvFile::load(&target, &dirs.config, ctx.uid).map_err(|e| one("environment", &e))?;
+    let file = EnvFile::load(target, &dirs.config, ctx.uid).map_err(|e| one("environment", &e))?;
     let env = envctl_config::parse(&file.text).map_err(|errors| {
         errors
             .errors()
@@ -108,99 +126,20 @@ fn check(
             .map(ErrorItem::from)
             .collect::<Vec<_>>()
     })?;
-    Ok((validated, env.name.as_str().to_owned()))
+    Ok(Checked {
+        env,
+        validated,
+        dirs,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{Output, RunError};
+    use crate::testutil::{FakeRunner, GOOD, NO_ENGINE, go, machine};
     use clap::Parser;
     use envctl_config::StdFs;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::path::{Path, PathBuf};
-    use std::time::Duration;
-
-    /// A runner that answers the connection query with a canned result.
-    struct FakeRunner(Option<&'static str>);
-
-    impl Runner for FakeRunner {
-        fn run(&self, _p: &str, _a: &[&str], _l: Duration) -> Result<Output, RunError> {
-            match self.0 {
-                Some(json) => Ok(Output {
-                    stdout: json.as_bytes().to_vec(),
-                    stderr: vec![],
-                    success: true,
-                }),
-                None => Err(RunError::TimedOut),
-            }
-        }
-    }
-
-    /// A home folder in a temp directory, with envctl's configuration folder
-    /// (mode 0700) holding `environments/<name>.toml`, and a `code` folder.
-    struct Machine {
-        _t: tempfile::TempDir,
-        home: PathBuf,
-    }
-
-    fn private(p: &Path) {
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
-    fn machine(file: &str, text: &str) -> Machine {
-        let t = tempfile::tempdir().unwrap();
-        let home = t.path().canonicalize().unwrap().join("home");
-        let envs = home.join(".config/envctl/environments");
-        std::fs::create_dir_all(&envs).unwrap();
-        std::fs::create_dir_all(home.join("code/secrets")).unwrap();
-        private(&home.join(".config/envctl"));
-        std::fs::write(envs.join(file), text).unwrap();
-        Machine { _t: t, home }
-    }
-
-    struct Ran {
-        code: u8,
-        out: String,
-        err: String,
-    }
-
-    fn go(m: &Machine, runner: &dyn Runner, args: &[&str]) -> Ran {
-        let cli =
-            Cli::try_parse_from(std::iter::once("envctl").chain(args.iter().copied())).unwrap();
-        let uid = std::fs::metadata(&m.home).unwrap().uid();
-        let ctx = Context {
-            vars: EnvVars {
-                home: Some(m.home.clone()),
-                ..EnvVars::default()
-            },
-            uid,
-            platform: Platform::Linux,
-            runner,
-            fs: &StdFs,
-        };
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run(&cli, &ctx, &mut out, &mut err);
-        Ran {
-            code,
-            out: String::from_utf8(out).unwrap(),
-            err: String::from_utf8(err).unwrap(),
-        }
-    }
-
-    const NO_ENGINE: FakeRunner = FakeRunner(None);
-
-    const GOOD: &str = r#"
-envctl = 1
-name = "proj"
-mounts = [
-  { host = "~/code", at = "/work", mode = "rw" },
-  { at = "/work/secrets", mode = "hidden" },
-  { at = "/home/agent/.cache", mode = "volume" },
-]
-[network]
-allow = ["registry.npmjs.org"]
-"#;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn a_valid_file_exits_zero_and_prints_the_summary() {
@@ -409,8 +348,7 @@ allow = ["registry.npmjs.org"]
     fn the_other_commands_are_not_implemented_yet() {
         let m = machine("proj.toml", GOOD);
         for args in [
-            &["plan", "proj"][..],
-            &["apply", "proj", "--yes"],
+            &["apply", "proj", "--yes"][..],
             &["up", "proj"],
             &["down", "proj"],
             &["status"],

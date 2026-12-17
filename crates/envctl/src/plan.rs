@@ -1,0 +1,909 @@
+//! `envctl plan`: work out the desired environment, compare it with what
+//! was last applied, print the changes by cost, and save the plan. See
+//! "`envctl plan <name>`" in `docs/cli.md`.
+
+use crate::cli::PlanArgs;
+use crate::desired::{AccessName, DMount, Desired, ToCreate};
+use crate::diff::{self, Change, Cost};
+use crate::envfile::Target;
+use crate::report::{ErrorItem, WarningItem, write_errors};
+use crate::run::{Context, check_target};
+use crate::sshcfg::{self, IncludeCheck};
+use crate::store;
+use envctl_config::{Engine, Name};
+use serde::Serialize;
+use std::io::{self, Write};
+
+/// The version of the JSON document.
+pub const SCHEMA: u32 = 1;
+
+/// A credential location a `sensitive` mount covers, with the mount.
+#[derive(Debug, Serialize)]
+pub struct CredentialItem {
+    /// Where the mount appears in the container.
+    pub at: String,
+    /// The mount's host path, as written.
+    pub host: String,
+    /// The credential location covered.
+    pub location: String,
+}
+
+/// What `plan` found, as data. This is the `--json` document.
+#[derive(Debug, Serialize)]
+pub struct PlanReport {
+    pub schema: u32,
+    pub ok: bool,
+    pub errors: Vec<ErrorItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub changes: Vec<Change>,
+    pub nothing_to_change: bool,
+    /// An earlier saved plan was deleted, because there is nothing to apply.
+    pub removed_stale_plan: bool,
+    pub credentials: Vec<CredentialItem>,
+    pub mounts: Vec<DMount>,
+    pub to_create: Vec<ToCreate>,
+    pub http_rules: Vec<String>,
+    pub warnings: Vec<WarningItem>,
+    pub include_missing: bool,
+    /// The line to add to `~/.ssh/config`, when it is missing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_line: Option<String>,
+    pub toolchains_ignored: Vec<String>,
+    /// Where the plan was saved; null when nothing was saved.
+    pub saved: Option<String>,
+}
+
+impl PlanReport {
+    fn refused(errors: Vec<ErrorItem>) -> Self {
+        Self {
+            schema: SCHEMA,
+            ok: false,
+            errors,
+            name: None,
+            changes: vec![],
+            nothing_to_change: false,
+            removed_stale_plan: false,
+            credentials: vec![],
+            mounts: vec![],
+            to_create: vec![],
+            http_rules: vec![],
+            warnings: vec![],
+            include_missing: false,
+            include_line: None,
+            toolchains_ignored: vec![],
+            saved: None,
+        }
+    }
+}
+
+/// `envctl plan <name>`: the exit code, or the failure to write the output.
+pub fn run(
+    args: &PlanArgs,
+    ctx: &Context<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> io::Result<u8> {
+    let report = build(&args.name, ctx).unwrap_or_else(PlanReport::refused);
+    if args.json {
+        serde_json::to_writer(&mut *out, &report).map_err(io::Error::from)?;
+        writeln!(out)?;
+    } else {
+        report.write_text(out, err)?;
+    }
+    Ok(u8::from(!report.ok))
+}
+
+fn refused(path: &str, e: impl std::fmt::Display) -> Vec<ErrorItem> {
+    vec![ErrorItem::refused(path, e)]
+}
+
+/// Work out the plan and save it, or say what was refused.
+fn build(name_arg: &str, ctx: &Context<'_>) -> Result<PlanReport, Vec<ErrorItem>> {
+    // Only names: a path has no meaning to `apply`, which uses the saved plan.
+    let name = Name::new(name_arg).map_err(|e| {
+        refused(
+            "environment",
+            format!("environment name `{name_arg}` is refused: {e}"),
+        )
+    })?;
+    let checked = check_target(&Target::Name(name.clone()), ctx)?;
+    if checked.env.engine == Engine::Docker {
+        return Err(refused(
+            "engine",
+            "`engine = \"docker\"` is refused: phase 1 supports rootless Podman only, and Docker comes in phase 5",
+        ));
+    }
+    let desired = Desired::build(&checked.env, &checked.validated);
+    let name = name.as_str();
+
+    let store = store::open(&checked.dirs.state, name, ctx.uid).map_err(|e| refused("state", e))?;
+    let applied = store
+        .read_applied(name)
+        .map_err(|e| refused("applied.json", e))?;
+    let changes = diff::changes(applied.as_ref(), &desired);
+    let mut removed_stale_plan = false;
+    let saved = if changes.is_empty() {
+        removed_stale_plan = store.delete_plan().map_err(|e| refused("plan.json", e))?;
+        None
+    } else {
+        let path = store
+            .save_plan(&desired)
+            .map_err(|e| refused("plan.json", e))?;
+        Some(path.display().to_string())
+    };
+
+    let mut warnings: Vec<WarningItem> = checked
+        .validated
+        .warnings
+        .iter()
+        .map(WarningItem::from)
+        .collect();
+    let ssh_config = checked.dirs.state.join("ssh_config");
+    let (include_missing, include_line) = match sshcfg::check(&checked.dirs.home, &ssh_config) {
+        IncludeCheck::Present => (false, None),
+        IncludeCheck::Missing => (
+            true,
+            Some(sshcfg::include_line(&checked.dirs.home, &ssh_config)),
+        ),
+        IncludeCheck::Unknown(reason) => {
+            warnings.push(WarningItem {
+                path: "ssh_config".into(),
+                message: format!(
+                    "the `Include` line in ~/.ssh/config could not be checked: {reason}"
+                ),
+            });
+            (false, None)
+        }
+    };
+    let credentials = desired
+        .workspace
+        .mounts
+        .iter()
+        .filter_map(|m| match m {
+            DMount::Bind {
+                at,
+                host,
+                credentials,
+                ..
+            } => Some(credentials.iter().map(|c| CredentialItem {
+                at: at.clone(),
+                host: host.clone(),
+                location: c.clone(),
+            })),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let http_rules = desired
+        .proxy
+        .allow
+        .iter()
+        .filter(|r| r.starts_with("http://"))
+        .cloned()
+        .collect();
+    Ok(PlanReport {
+        schema: SCHEMA,
+        ok: true,
+        errors: vec![],
+        name: Some(name.to_owned()),
+        nothing_to_change: changes.is_empty(),
+        removed_stale_plan,
+        changes,
+        credentials,
+        mounts: desired.workspace.mounts,
+        to_create: desired.to_create,
+        http_rules,
+        warnings,
+        include_missing,
+        include_line,
+        toolchains_ignored: checked
+            .env
+            .toolchains
+            .iter()
+            .map(|t| format!("{}@{}", t.name(), t.version()))
+            .collect(),
+        saved,
+    })
+}
+
+fn group_title(cost: Cost) -> &'static str {
+    match cost {
+        Cost::Create => "create:",
+        Cost::Live => "live (no interruption):",
+        Cost::Restart => "restart (the workspace is recreated):",
+        Cost::Rebuild => "rebuild (the image is rebuilt):",
+    }
+}
+
+fn change_line(c: &Change) -> String {
+    let at = c.at.as_deref().unwrap_or("");
+    let before = c.before.as_deref().unwrap_or("");
+    let after = c.after.as_deref().unwrap_or("");
+    match c.kind {
+        "create_environment" => "the environment is not applied yet: all of it is new".into(),
+        "allow_added" => format!("+ allow {after}"),
+        "allow_removed" => format!("- allow {before}"),
+        "allow_reordered" => "the allow-list's order changed".into(),
+        "ssh_changed" => format!("ssh alias {before} -> {after}"),
+        "mount_added" => format!("+ mount at {at}: {after}"),
+        "mount_removed" => format!("- mount at {at}: {before}"),
+        "mount_changed" => format!("~ mount at {at}:\n      was: {before}\n      now: {after}"),
+        "mounts_reordered" => "the mounts' order changed".into(),
+        "mount_point_missing" => format!("mount point to create: {at}"),
+        "image_changed" => format!("image {before} -> {after}"),
+        other => other.to_owned(),
+    }
+}
+
+impl PlanReport {
+    /// For a person: errors on `err`; everything else on `out`.
+    fn write_text(&self, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {
+        write_errors(&self.errors, err)?;
+        if !self.ok {
+            return Ok(());
+        }
+        let name = self.name.as_deref().unwrap_or("");
+
+        if !self.credentials.is_empty() {
+            writeln!(out, "Credential locations covered by `sensitive` mounts:")?;
+            for c in &self.credentials {
+                writeln!(out, "  {}  (mount {} at {})", c.location, c.host, c.at)?;
+            }
+            writeln!(out)?;
+        }
+
+        if self.nothing_to_change {
+            writeln!(out, "Environment `{name}`: nothing to change")?;
+        } else {
+            writeln!(out, "Changes to environment `{name}`:")?;
+            for cost in [Cost::Create, Cost::Live, Cost::Restart, Cost::Rebuild] {
+                let group: Vec<_> = self.changes.iter().filter(|c| c.cost == cost).collect();
+                if group.is_empty() {
+                    continue;
+                }
+                writeln!(out, "  {}", group_title(cost))?;
+                for c in group {
+                    writeln!(out, "    {}", change_line(c))?;
+                }
+            }
+        }
+
+        let binds: Vec<_> = self
+            .mounts
+            .iter()
+            .filter_map(|m| match m {
+                DMount::Bind {
+                    at,
+                    access,
+                    host,
+                    resolved,
+                    ..
+                } => Some((at, access, host, resolved)),
+                _ => None,
+            })
+            .collect();
+        if !binds.is_empty() {
+            writeln!(out, "\nBind mounts:")?;
+            for (at, access, host, resolved) in binds {
+                let access = match access {
+                    AccessName::Ro => "ro",
+                    AccessName::Rw => "rw",
+                };
+                writeln!(out, "  {host} -> {resolved} ({access}) at {at}")?;
+            }
+        }
+
+        if !self.to_create.is_empty() {
+            writeln!(out, "\nHost folders and files `apply` will create:")?;
+            for t in &self.to_create {
+                writeln!(out, "  {} ({})", t.path, t.kind.word())?;
+            }
+        }
+
+        if !self.http_rules.is_empty() {
+            writeln!(out, "\nPlain-HTTP rules:")?;
+            for r in &self.http_rules {
+                writeln!(
+                    out,
+                    "  {r}: downloads through it have no integrity protection"
+                )?;
+            }
+        }
+
+        if !self.warnings.is_empty() || !self.toolchains_ignored.is_empty() {
+            writeln!(out)?;
+        }
+        for w in &self.warnings {
+            writeln!(out, "warning: {}: {}", w.path, w.message)?;
+        }
+        if !self.toolchains_ignored.is_empty() {
+            writeln!(
+                out,
+                "note: toolchains are not installed until phase 3; ignored: {}",
+                self.toolchains_ignored.join(", ")
+            )?;
+        }
+
+        if let Some(line) = &self.include_line {
+            writeln!(
+                out,
+                "\nTo connect with `ssh envctl-{name}`, add this line to ~/.ssh/config, before any Host or Match line:\n  {line}"
+            )?;
+        }
+
+        match &self.saved {
+            Some(path) => writeln!(out, "\nPlan saved to {path}")?,
+            None if self.removed_stale_plan => {
+                writeln!(out, "\nRemoved the saved plan; there is nothing to apply.")?;
+            }
+            None => writeln!(out, "\nNo plan saved.")?,
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::desired::Desired;
+    use crate::testutil::{GOOD, Machine, NO_ENGINE, Ran, go, machine};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::PathBuf;
+
+    fn plan(m: &Machine, extra: &[&str]) -> Ran {
+        let mut args = vec!["plan", "proj"];
+        args.extend_from_slice(extra);
+        go(m, &NO_ENGINE, &args)
+    }
+
+    fn env_dir(m: &Machine) -> PathBuf {
+        m.home.join(".local/state/envctl/proj")
+    }
+
+    fn mode(p: &std::path::Path) -> u32 {
+        std::fs::metadata(p).unwrap().mode() & 0o7777
+    }
+
+    fn saved(m: &Machine) -> Desired {
+        serde_json::from_slice(&std::fs::read(env_dir(m).join("plan.json")).unwrap()).unwrap()
+    }
+
+    /// Record what the last plan said as applied (changed by `edit`), and
+    /// remove the plan.
+    fn apply_by_hand(m: &Machine, edit: impl FnOnce(&mut Desired)) {
+        let mut d = saved(m);
+        edit(&mut d);
+        let applied = env_dir(m).join("applied.json");
+        std::fs::write(&applied, serde_json::to_vec(&d).unwrap()).unwrap();
+        std::fs::set_permissions(&applied, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(env_dir(m).join("plan.json")).unwrap();
+    }
+
+    fn json(r: &Ran) -> serde_json::Value {
+        serde_json::from_str(&r.out).unwrap_or_else(|e| panic!("{e}: {}", r.out))
+    }
+
+    fn kinds(v: &serde_json::Value) -> Vec<(String, String)> {
+        v["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["cost"].as_str().unwrap().to_owned(),
+                    c["kind"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    fn k(cost: &str, kind: &str) -> (String, String) {
+        (cost.to_owned(), kind.to_owned())
+    }
+
+    // ---- first plan ----
+
+    #[test]
+    fn a_first_plan_creates_everything_and_saves_it() {
+        let m = machine("proj.toml", GOOD);
+        let r = plan(&m, &[]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(r.err, "");
+        assert!(r.out.contains("create"), "{}", r.out);
+        let path = env_dir(&m).join("plan.json");
+        assert!(r.out.contains(&path.display().to_string()), "{}", r.out);
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&env_dir(&m)), 0o700);
+        assert_eq!(mode(&m.home.join(".local/state/envctl")), 0o700);
+    }
+
+    #[test]
+    fn the_saved_plan_is_the_desired_environment_with_resolved_paths() {
+        let m = machine("proj.toml", GOOD);
+        plan(&m, &[]);
+        let d = saved(&m);
+        let code = m.home.join("code").display().to_string();
+        assert_eq!(d.name, "proj");
+        assert_eq!(d.proxy.allow, ["registry.npmjs.org"]);
+        assert_eq!(d.workspace.image, "localhost/envctl-workspace:dev");
+        assert_eq!(d.ssh.alias, "envctl-proj");
+        let v = serde_json::to_value(&d).unwrap();
+        let mounts = &v["workspace"]["mounts"];
+        assert_eq!(mounts[0]["type"], "bind");
+        assert_eq!(mounts[0]["host"], "~/code");
+        assert_eq!(mounts[0]["resolved"], code);
+        assert_eq!(mounts[0]["access"], "rw");
+        assert_eq!(mounts[1]["type"], "hidden");
+        assert_eq!(mounts[1]["host"], format!("{code}/secrets"));
+        assert_eq!(mounts[2]["type"], "volume");
+    }
+
+    #[test]
+    fn json_output_has_the_documented_fields() {
+        let m = machine("proj.toml", GOOD);
+        let r = plan(&m, &["--json"]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(r.err, "");
+        let v = json(&r);
+        assert_eq!(v["schema"], 1);
+        assert_eq!(v["ok"], true);
+        assert_eq!(kinds(&v), [k("create", "create_environment")]);
+        for key in [
+            "errors",
+            "credentials",
+            "to_create",
+            "http_rules",
+            "warnings",
+            "toolchains_ignored",
+        ] {
+            assert!(v[key].is_array(), "{key}");
+        }
+        assert_eq!(v["include_missing"], true);
+        assert_eq!(
+            v["saved"],
+            env_dir(&m).join("plan.json").display().to_string()
+        );
+        assert_eq!(v["mounts"].as_array().unwrap().len(), 3);
+    }
+
+    // ---- costs ----
+
+    #[test]
+    fn an_allow_list_difference_is_live() {
+        let m = machine("proj.toml", GOOD);
+        plan(&m, &[]);
+        apply_by_hand(&m, |d| d.proxy.allow.push("old.example.com".into()));
+        let r = plan(&m, &["--json"]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        let v = json(&r);
+        assert_eq!(kinds(&v), [k("live", "allow_removed")]);
+        assert_eq!(v["changes"][0]["before"], "old.example.com");
+
+        edit_applied(&m, |d| d.proxy.allow.clear());
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(kinds(&v), [k("live", "allow_added")]);
+        assert_eq!(v["changes"][0]["after"], "registry.npmjs.org");
+    }
+
+    /// Change the applied record in place.
+    fn edit_applied(m: &Machine, edit: impl FnOnce(&mut Desired)) {
+        let applied = env_dir(m).join("applied.json");
+        let mut d: Desired = serde_json::from_slice(&std::fs::read(&applied).unwrap()).unwrap();
+        edit(&mut d);
+        std::fs::write(&applied, serde_json::to_vec(&d).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn mount_differences_are_restart() {
+        let m = machine("proj.toml", GOOD);
+        plan(&m, &[]);
+        apply_by_hand(&m, |d| {
+            d.workspace.mounts.pop();
+        });
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(kinds(&v), [k("restart", "mount_added")]);
+        assert_eq!(v["changes"][0]["at"], "/home/agent/.cache");
+    }
+
+    #[test]
+    fn a_moved_resolved_path_is_restart_and_shows_both_paths() {
+        let m = machine("proj.toml", GOOD);
+        plan(&m, &[]);
+        apply_by_hand(&m, |d| {
+            let mut v = serde_json::to_value(&*d).unwrap();
+            v["workspace"]["mounts"][0]["resolved"] = "/old/place/code".into();
+            *d = serde_json::from_value(v).unwrap();
+        });
+        let r = plan(&m, &[]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(r.out.contains("/old/place/code"), "{}", r.out);
+        assert!(r.out.contains(&m.home.join("code").display().to_string()));
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(kinds(&v), [k("restart", "mount_changed")]);
+    }
+
+    #[test]
+    fn a_different_image_is_a_rebuild() {
+        let m = machine("proj.toml", GOOD);
+        plan(&m, &[]);
+        apply_by_hand(&m, |d| {
+            d.workspace.image = "localhost/envctl-workspace:old".into()
+        });
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(kinds(&v), [k("rebuild", "image_changed")]);
+    }
+
+    #[test]
+    fn several_costs_are_grouped_live_then_restart_then_rebuild() {
+        let m = machine("proj.toml", GOOD);
+        plan(&m, &[]);
+        apply_by_hand(&m, |d| {
+            d.workspace.image = "old".into();
+            d.workspace.mounts.pop();
+            d.proxy.allow.push("old.example.com".into());
+        });
+        let r = plan(&m, &[]);
+        let live = r.out.find("live").expect("live group");
+        let restart = r.out.find("restart").expect("restart group");
+        let rebuild = r.out.find("rebuild").expect("rebuild group");
+        assert!(live < restart && restart < rebuild, "{}", r.out);
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(
+            kinds(&v),
+            [
+                k("live", "allow_removed"),
+                k("restart", "mount_added"),
+                k("rebuild", "image_changed")
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_groups_are_left_out() {
+        let m = machine("proj.toml", GOOD);
+        plan(&m, &[]);
+        apply_by_hand(&m, |d| d.proxy.allow.push("old.example.com".into()));
+        let r = plan(&m, &[]);
+        assert!(r.out.contains("live"), "{}", r.out);
+        assert!(
+            !r.out.contains("restart") && !r.out.contains("rebuild"),
+            "{}",
+            r.out
+        );
+    }
+
+    // ---- no change ----
+
+    #[test]
+    fn nothing_to_change_saves_nothing_and_deletes_a_stale_plan() {
+        let m = machine("proj.toml", GOOD);
+        plan(&m, &[]);
+        apply_by_hand(&m, |_| {});
+        let stale = env_dir(&m).join("plan.json");
+        std::fs::write(&stale, "stale").unwrap();
+        let r = plan(&m, &[]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(r.out.contains("nothing to change"), "{}", r.out);
+        assert!(
+            r.out
+                .contains("Removed the saved plan; there is nothing to apply"),
+            "{}",
+            r.out
+        );
+        assert!(!stale.exists());
+
+        // The second time there is no stale plan to remove.
+        let r = plan(&m, &[]);
+        assert!(!r.out.contains("Removed"), "{}", r.out);
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(v["nothing_to_change"], true);
+        assert_eq!(v["removed_stale_plan"], false);
+        assert_eq!(v["saved"], serde_json::Value::Null);
+        assert_eq!(v["changes"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn json_says_when_a_stale_plan_was_removed() {
+        let m = machine("proj.toml", GOOD);
+        plan(&m, &[]);
+        apply_by_hand(&m, |_| {});
+        std::fs::write(env_dir(&m).join("plan.json"), "stale").unwrap();
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(v["removed_stale_plan"], true);
+        assert!(!env_dir(&m).join("plan.json").exists());
+    }
+
+    #[test]
+    fn a_plan_with_changes_does_not_report_a_removed_plan() {
+        let m = machine("proj.toml", GOOD);
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(v["removed_stale_plan"], false);
+    }
+
+    #[test]
+    fn a_missing_mount_point_is_a_restart_change_until_it_exists() {
+        let text = "envctl = 1\nname = \"proj\"\nmounts = [\n  { host = \"~/code\", at = \"/work\", mode = \"rw\" },\n  { at = \"/work/missing\", mode = \"volume\" },\n]\n";
+        let m = machine("proj.toml", text);
+        plan(&m, &[]);
+        apply_by_hand(&m, |_| {});
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(kinds(&v), [k("restart", "mount_point_missing")]);
+        let missing = m.home.join("code/missing").display().to_string();
+        assert_eq!(v["changes"][0]["at"], missing);
+        // Once it exists, the change is gone.
+        std::fs::create_dir(m.home.join("code/missing")).unwrap();
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(v["nothing_to_change"], true);
+    }
+
+    // ---- refusals ----
+
+    fn with_old_plan(m: &Machine) -> PathBuf {
+        let dir = env_dir(m);
+        std::fs::create_dir_all(&dir).unwrap();
+        for d in [dir.parent().unwrap(), &dir] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let p = dir.join("plan.json");
+        std::fs::write(&p, "OLD").unwrap();
+        p
+    }
+
+    #[test]
+    fn a_parse_or_validation_error_saves_nothing_and_keeps_the_old_plan() {
+        for text in [
+            "envctl = 1\nname = \"proj\"\nbogus = 1\n",
+            "envctl = 1\nname = \"proj\"\nmounts = [{ host = \"~\", at = \"/h\", mode = \"rw\" }]\n",
+        ] {
+            let m = machine("proj.toml", text);
+            let old = with_old_plan(&m);
+            let r = plan(&m, &[]);
+            assert_eq!(r.code, 1, "{}", r.out);
+            assert_eq!(r.out, "");
+            assert!(!r.err.is_empty());
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), "OLD");
+        }
+    }
+
+    #[test]
+    fn json_mode_reports_errors_in_the_document() {
+        let m = machine("proj.toml", "envctl = 1\nname = \"proj\"\nbogus = 1\n");
+        let r = plan(&m, &["--json"]);
+        assert_eq!(r.code, 1);
+        assert_eq!(r.err, "");
+        let v = json(&r);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["errors"][0]["line"], 3);
+        assert_eq!(v["saved"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn docker_is_refused_saying_phase_five() {
+        let m = machine(
+            "proj.toml",
+            "envctl = 1\nname = \"proj\"\nengine = \"docker\"\n",
+        );
+        let r = plan(&m, &[]);
+        assert_eq!(r.code, 1);
+        assert!(
+            r.err.contains("Docker") && r.err.contains("phase 5"),
+            "{}",
+            r.err
+        );
+        assert!(!env_dir(&m).join("plan.json").exists());
+    }
+
+    #[test]
+    fn a_bad_name_is_refused() {
+        let m = machine("proj.toml", GOOD);
+        for bad in ["Bad_Name", "../x", "proj.toml"] {
+            let r = go(&m, &NO_ENGINE, &["plan", bad]);
+            assert_eq!(r.code, 1, "{bad}");
+            assert!(r.err.contains(bad), "{}", r.err);
+        }
+    }
+
+    #[test]
+    fn a_bad_applied_record_is_refused_and_the_old_plan_kept() {
+        for bad in ["not json", "{\"schema\":2}", ""] {
+            let m = machine("proj.toml", GOOD);
+            let old = with_old_plan(&m);
+            std::fs::write(env_dir(&m).join("applied.json"), bad).unwrap();
+            let r = plan(&m, &[]);
+            assert_eq!(r.code, 1, "{bad}");
+            assert!(r.err.contains("applied.json"), "{}", r.err);
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), "OLD");
+        }
+    }
+
+    #[test]
+    fn a_record_of_another_name_or_schema_is_refused() {
+        let m = machine("proj.toml", GOOD);
+        plan(&m, &[]);
+        apply_by_hand(&m, |d| d.name = "other".into());
+        let r = plan(&m, &[]);
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("other"), "{}", r.err);
+
+        edit_applied(&m, |d| {
+            d.name = "proj".into();
+            d.schema = 7;
+        });
+        let r = plan(&m, &[]);
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("schema"), "{}", r.err);
+    }
+
+    #[test]
+    fn an_unreadable_record_is_refused() {
+        if crate::testutil::skip_as_root("an_unreadable_record_is_refused") {
+            return;
+        }
+        let m = machine("proj.toml", GOOD);
+        plan(&m, &[]);
+        apply_by_hand(&m, |_| {});
+        let p = env_dir(&m).join("applied.json");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let r = plan(&m, &[]);
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("applied.json"), "{}", r.err);
+    }
+
+    #[test]
+    fn a_held_lock_refuses() {
+        let m = machine("proj.toml", GOOD);
+        let uid = std::fs::metadata(&m.home).unwrap().uid();
+        let _held = crate::store::open(&m.home.join(".local/state/envctl"), "proj", uid).unwrap();
+        let r = plan(&m, &[]);
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("another plan or apply"), "{}", r.err);
+        assert!(!env_dir(&m).join("plan.json").exists());
+    }
+
+    #[test]
+    fn a_state_folder_others_can_write_is_refused() {
+        let m = machine("proj.toml", GOOD);
+        let state = m.home.join(".local/state/envctl");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let r = plan(&m, &[]);
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("state folder"), "{}", r.err);
+    }
+
+    // ---- the Include line ----
+
+    const INCLUDE: &str = "Include ~/.local/state/envctl/ssh_config";
+
+    fn ssh_config(m: &Machine, text: &str) -> PathBuf {
+        let dir = m.home.join(".ssh");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config");
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_missing_include_line_is_shown_exactly() {
+        let m = machine("proj.toml", GOOD);
+        let r = plan(&m, &[]);
+        assert!(r.out.contains(INCLUDE), "{}", r.out);
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(v["include_missing"], true);
+        assert_eq!(v["include_line"], INCLUDE);
+        ssh_config(&m, "Host other\n  User x\n");
+        assert!(plan(&m, &[]).out.contains(INCLUDE));
+    }
+
+    #[test]
+    fn a_present_include_line_is_not_mentioned() {
+        for text in [
+            format!("{INCLUDE}\nHost x\n"),
+            format!("include {}/.local/state/envctl/ssh_config\n", "HOME"),
+        ] {
+            let m = machine("proj.toml", GOOD);
+            let text = text.replace("HOME", &m.home.display().to_string());
+            ssh_config(&m, &text);
+            let r = plan(&m, &[]);
+            assert!(!r.out.contains("Include"), "{text}: {}", r.out);
+            let v = json(&plan(&m, &["--json"]));
+            assert_eq!(v["include_missing"], false);
+        }
+    }
+
+    #[test]
+    fn an_include_after_a_host_line_counts_as_missing() {
+        let m = machine("proj.toml", GOOD);
+        ssh_config(&m, &format!("Host x\n{INCLUDE}\n"));
+        assert!(plan(&m, &[]).out.contains(INCLUDE));
+    }
+
+    #[test]
+    fn an_unreadable_ssh_config_is_a_warning_not_an_error() {
+        if crate::testutil::skip_as_root("an_unreadable_ssh_config_is_a_warning_not_an_error") {
+            return;
+        }
+        let m = machine("proj.toml", GOOD);
+        let p = ssh_config(&m, "Host x\n");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let r = plan(&m, &[]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(r.out.contains("could not be checked"), "{}", r.out);
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(v["include_missing"], false);
+        assert!(v["warnings"].as_array().unwrap().iter().any(|w| {
+            w["message"]
+                .as_str()
+                .unwrap()
+                .contains("could not be checked")
+        }));
+    }
+
+    // ---- text ----
+
+    #[test]
+    fn credentials_come_first_and_name_their_mount() {
+        let text = "envctl = 1\nname = \"proj\"\nmounts = [\n  { host = \"~/.aws\", at = \"/home/agent/.aws\", mode = \"ro\", sensitive = true },\n]\n";
+        let m = machine("proj.toml", text);
+        std::fs::create_dir_all(m.home.join(".aws")).unwrap();
+        let r = plan(&m, &[]);
+        assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+        let aws = m.home.join(".aws").display().to_string();
+        let cred = r.out.find(&aws).expect("credential location named");
+        assert!(r.out[..cred].contains("redential"), "{}", r.out);
+        let create = r.out.find("create").unwrap();
+        assert!(cred < create, "credentials before changes: {}", r.out);
+        assert!(r.out.contains("/home/agent/.aws"), "{}", r.out);
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(v["credentials"][0]["at"], "/home/agent/.aws");
+        assert_eq!(v["credentials"][0]["location"], aws);
+        assert_eq!(v["credentials"][0]["host"], "~/.aws");
+    }
+
+    #[test]
+    fn http_rules_carry_the_integrity_note() {
+        let text = "envctl = 1\nname = \"proj\"\n[network]\nallow = [\"http://example.com\", \"registry.npmjs.org\"]\n";
+        let m = machine("proj.toml", text);
+        let r = plan(&m, &[]);
+        assert!(r.out.contains("http://example.com"), "{}", r.out);
+        assert!(
+            r.out
+                .contains("downloads through it have no integrity protection"),
+            "{}",
+            r.out
+        );
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(v["http_rules"], serde_json::json!(["http://example.com"]));
+    }
+
+    #[test]
+    fn toolchains_get_the_phase_three_note() {
+        let text = "envctl = 1\nname = \"proj\"\ntoolchains = [\"node@22\"]\n";
+        let m = machine("proj.toml", text);
+        let r = plan(&m, &[]);
+        assert!(
+            r.out.contains("node@22") && r.out.contains("phase 3"),
+            "{}",
+            r.out
+        );
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(v["toolchains_ignored"], serde_json::json!(["node@22"]));
+        // Not part of the desired environment.
+        assert!(
+            !std::fs::read_to_string(env_dir(&m).join("plan.json"))
+                .unwrap()
+                .contains("node")
+        );
+    }
+
+    #[test]
+    fn bind_mounts_and_mount_points_are_listed() {
+        let text = "envctl = 1\nname = \"proj\"\nmounts = [\n  { host = \"~/code\", at = \"/work\", mode = \"rw\" },\n  { at = \"/work/missing\", mode = \"volume\" },\n]\n";
+        let m = machine("proj.toml", text);
+        let r = plan(&m, &[]);
+        assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+        assert!(r.out.contains("~/code"), "{}", r.out);
+        assert!(r.out.contains(&m.home.join("code").display().to_string()));
+        assert!(r.out.contains("rw"), "{}", r.out);
+    }
+}

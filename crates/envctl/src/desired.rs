@@ -1,0 +1,274 @@
+//! The desired environment: what `plan` works out and saves, and what
+//! `apply` records once it is done. It is engine-independent: engine
+//! resource names are the engine layer's business.
+
+use envctl_config::{Access, Environment, HostKind, Mount, MountCheck, Validated};
+use serde::{Deserialize, Serialize};
+
+/// The version of the saved documents.
+pub const SCHEMA: u32 = 1;
+
+/// The workspace image. The only place that names it.
+pub const WORKSPACE_IMAGE: &str = "localhost/envctl-workspace:dev";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Desired {
+    pub schema: u32,
+    pub name: String,
+    pub engine: EngineName,
+    pub proxy: Proxy,
+    pub workspace: Workspace,
+    /// Host mount points `apply` will create, in mount order.
+    pub to_create: Vec<ToCreate>,
+    pub ssh: SshEntry,
+}
+
+/// Plan refuses Docker, so a desired environment can only be Podman's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineName {
+    Podman,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Proxy {
+    /// The rules' canonical texts, in file order.
+    pub allow: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Workspace {
+    pub image: String,
+    pub mounts: Vec<DMount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshEntry {
+    pub alias: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KindName {
+    Directory,
+    File,
+}
+
+impl KindName {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Directory => "directory",
+            Self::File => "file",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessName {
+    Ro,
+    Rw,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToCreate {
+    pub path: String,
+    pub kind: KindName,
+}
+
+/// One mount, carrying what validation found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum DMount {
+    Bind {
+        at: String,
+        access: AccessName,
+        /// The host path as written.
+        host: String,
+        resolved: String,
+        kind: KindName,
+        sensitive: bool,
+        /// Credential locations covered (only with `sensitive`).
+        credentials: Vec<String>,
+    },
+    Volume {
+        at: String,
+    },
+    Hidden {
+        at: String,
+        /// The host path covered.
+        host: String,
+        kind: KindName,
+    },
+    Redacted {
+        at: String,
+        /// The host path covered.
+        host: String,
+        show: Vec<String>,
+    },
+}
+
+impl DMount {
+    /// Where the mount appears in the container.
+    pub fn at(&self) -> &str {
+        match self {
+            Self::Bind { at, .. }
+            | Self::Volume { at }
+            | Self::Hidden { at, .. }
+            | Self::Redacted { at, .. } => at,
+        }
+    }
+}
+
+fn kind(k: HostKind) -> KindName {
+    match k {
+        HostKind::Directory => KindName::Directory,
+        HostKind::File => KindName::File,
+    }
+}
+
+fn shown(p: &std::path::Path) -> String {
+    p.display().to_string()
+}
+
+impl Desired {
+    /// What the environment should be, from the parsed file and what
+    /// validation found. `plan` refuses Docker before it gets here.
+    pub fn build(env: &Environment, validated: &Validated) -> Self {
+        let mut to_create: Vec<ToCreate> = Vec::new();
+        let mut add = |items: &[envctl_config::ToCreate]| {
+            for t in items {
+                let item = ToCreate {
+                    path: shown(&t.path),
+                    kind: kind(t.kind),
+                };
+                if !to_create.contains(&item) {
+                    to_create.push(item);
+                }
+            }
+        };
+        let mut mounts = Vec::new();
+        for v in &validated.mounts {
+            let at = match &v.mount {
+                Mount::Bind { at, .. }
+                | Mount::Volume { at }
+                | Mount::Hidden { at }
+                | Mount::Redacted { at, .. } => at.as_str().to_owned(),
+            };
+            let item = match (&v.mount, &v.check) {
+                (
+                    Mount::Bind {
+                        host,
+                        access,
+                        sensitive,
+                        ..
+                    },
+                    MountCheck::Bind {
+                        resolved,
+                        kind: k,
+                        credentials,
+                        to_create: tc,
+                    },
+                ) => {
+                    add(tc);
+                    DMount::Bind {
+                        at,
+                        access: match access {
+                            Access::ReadOnly => AccessName::Ro,
+                            Access::ReadWrite => AccessName::Rw,
+                        },
+                        host: host.as_str().to_owned(),
+                        resolved: shown(resolved),
+                        kind: kind(*k),
+                        sensitive: *sensitive,
+                        credentials: credentials.iter().map(|c| shown(c)).collect(),
+                    }
+                }
+                (_, MountCheck::Volume { to_create: tc }) => {
+                    add(tc);
+                    DMount::Volume { at }
+                }
+                (Mount::Hidden { .. }, MountCheck::Covered { host, kind: k, .. }) => {
+                    DMount::Hidden {
+                        at,
+                        host: shown(host),
+                        kind: kind(*k),
+                    }
+                }
+                (Mount::Redacted { show, .. }, MountCheck::Covered { host, .. }) => {
+                    DMount::Redacted {
+                        at,
+                        host: shown(host),
+                        show: show.iter().map(|s| s.as_str().to_owned()).collect(),
+                    }
+                }
+                // Validation pairs every mount with its own kind of check.
+                _ => continue,
+            };
+            mounts.push(item);
+        }
+        Self {
+            schema: SCHEMA,
+            name: env.name.as_str().to_owned(),
+            engine: EngineName::Podman,
+            proxy: Proxy {
+                allow: env.network.allow.iter().map(ToString::to_string).collect(),
+            },
+            workspace: Workspace {
+                image: WORKSPACE_IMAGE.to_owned(),
+                mounts,
+            },
+            to_create,
+            ssh: SshEntry {
+                alias: format!("envctl-{}", env.name.as_str()),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::sample;
+
+    #[test]
+    fn round_trips_through_json() {
+        let d = sample();
+        let text = serde_json::to_string(&d).unwrap();
+        assert_eq!(serde_json::from_str::<Desired>(&text).unwrap(), d);
+    }
+
+    #[test]
+    fn the_json_shape_is_the_documented_one() {
+        let v = serde_json::to_value(sample()).unwrap();
+        assert_eq!(v["schema"], 1);
+        assert_eq!(v["engine"], "podman");
+        assert_eq!(v["proxy"]["allow"][0], "registry.npmjs.org");
+        assert_eq!(v["workspace"]["image"], "localhost/envctl-workspace:dev");
+        assert_eq!(v["workspace"]["mounts"][0]["type"], "bind");
+        assert_eq!(v["workspace"]["mounts"][0]["access"], "rw");
+        assert_eq!(v["workspace"]["mounts"][1]["type"], "hidden");
+        assert_eq!(v["workspace"]["mounts"][2]["show"][0], "PORT");
+        assert_eq!(v["workspace"]["mounts"][3]["type"], "volume");
+        assert_eq!(v["to_create"][0]["kind"], "directory");
+        assert_eq!(v["ssh"]["alias"], "envctl-proj");
+    }
+
+    #[test]
+    fn unknown_fields_and_docker_are_refused_on_reading() {
+        let mut v = serde_json::to_value(sample()).unwrap();
+        v["extra"] = 1.into();
+        assert!(serde_json::from_value::<Desired>(v).is_err());
+        let mut v = serde_json::to_value(sample()).unwrap();
+        v["engine"] = "docker".into();
+        assert!(serde_json::from_value::<Desired>(v).is_err());
+        let mut v = serde_json::to_value(sample()).unwrap();
+        v["workspace"]["mounts"][3]["extra"] = 1.into();
+        assert!(serde_json::from_value::<Desired>(v).is_err());
+    }
+}

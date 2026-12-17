@@ -234,14 +234,7 @@ impl Report {
         out: &mut dyn Write,
         err: &mut dyn Write,
     ) -> io::Result<()> {
-        for e in &self.errors {
-            match (e.line, e.column) {
-                (Some(l), Some(c)) => {
-                    writeln!(err, "{} (line {l}, column {c}): {}", e.path, e.message)?
-                }
-                _ => writeln!(err, "{}: {}", e.path, e.message)?,
-            }
-        }
+        write_errors(&self.errors, err)?;
         if !self.ok {
             return Ok(());
         }
@@ -261,6 +254,19 @@ impl Report {
         }
         Ok(())
     }
+}
+
+/// Errors for a person, one per line in the configuration errors' style.
+pub fn write_errors(errors: &[ErrorItem], err: &mut dyn Write) -> io::Result<()> {
+    for e in errors {
+        match (e.line, e.column) {
+            (Some(l), Some(c)) => {
+                writeln!(err, "{} (line {l}, column {c}): {}", e.path, e.message)?;
+            }
+            _ => writeln!(err, "{}: {}", e.path, e.message)?,
+        }
+    }
+    Ok(())
 }
 
 fn write_mount(out: &mut dyn Write, i: usize, m: &MountItem) -> io::Result<()> {
