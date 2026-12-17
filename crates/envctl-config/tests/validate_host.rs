@@ -127,7 +127,7 @@ fn a_symlink_to_a_regular_file_is_a_file() {
 }
 
 #[test]
-fn other_modes_come_back_unchecked() {
+fn other_modes_are_checked_by_the_container_path_rules() {
     let src = r#"
 envctl = 1
 name = "x"
@@ -138,11 +138,15 @@ mounts = [
   { at = "/work/r", mode = "redacted" },
 ]
 "#;
-    let v = ok(&parse(src).unwrap(), &inputs(), &base());
+    let mut fs = base();
+    fs.dir("/data/proj/h");
+    fs.file("/data/proj/r");
+    let v = ok(&parse(src).unwrap(), &inputs(), &fs);
     assert_eq!(v.mounts.len(), 4);
     assert!(matches!(v.mounts[0].check, MountCheck::Bind { .. }));
-    for m in &v.mounts[1..] {
-        assert_eq!(m.check, MountCheck::Unchecked);
+    assert!(matches!(v.mounts[1].check, MountCheck::Volume { .. }));
+    for m in &v.mounts[2..] {
+        assert!(matches!(m.check, MountCheck::Covered { .. }));
     }
     assert!(v.warnings.is_empty());
 }

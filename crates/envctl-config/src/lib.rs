@@ -3,6 +3,7 @@
 mod error;
 mod hostfs;
 mod model;
+mod nesting;
 mod parse;
 mod protected;
 #[cfg(feature = "testing")]
@@ -33,5 +34,5 @@ pub fn parse(input: &str) -> Result<Environment, ConfigErrors> {
 
 pub use protected::{Match, ProtectedLocation, credential_locations, refused_locations};
 pub use validate::{
-    HostKind, Inputs, MountCheck, Platform, Validated, ValidatedMount, Warning, validate,
+    HostKind, Inputs, MountCheck, Platform, ToCreate, Validated, ValidatedMount, Warning, validate,
 };

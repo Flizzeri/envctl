@@ -182,8 +182,9 @@ the rest of `at`. Then:
 - **`redacted` must be a regular file**, a dotenv file. `hidden` may be a
   folder or a file, and the note takes the same kind.
 - **It must not be reachable through another mount.** If any other bind
-  mount's resolved path contains the covered path, the content is visible
-  there, uncovered. This is refused, naming both mounts. The exception is
+  mount's resolved path overlaps the covered path (contains it, or lies
+  inside it), some of the content is visible there, uncovered. This is
+  refused, naming both mounts. The exception is
   another `hidden` or `redacted` mount that covers the same path at that
   location too.
 

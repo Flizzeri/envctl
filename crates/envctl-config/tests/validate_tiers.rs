@@ -395,7 +395,7 @@ fn mounts_other_than_bind_do_not_need_a_home_folder() {
         &bare(),
         &linux_fs(),
     );
-    assert_eq!(v.mounts[0].check, MountCheck::Unchecked);
+    assert_eq!(v.mounts[0].check, MountCheck::Volume { to_create: vec![] });
 }
 
 // ---- credentials ----

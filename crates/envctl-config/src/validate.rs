@@ -11,6 +11,7 @@
 use crate::error::{ConfigError, ConfigErrors};
 use crate::hostfs::{FileKind, HostFs};
 use crate::model::{Environment, HostPath, Mount};
+use crate::nesting::{self, Extra};
 use crate::tiers::{self, MountInfo};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -92,32 +93,68 @@ impl Inputs {
     }
 
     /// `XDG_RUNTIME_DIR`, read by the caller.
+    /// Inputs that are set but not absolute, by name.
+    pub(crate) fn not_absolute(&self) -> Vec<(&'static str, &Path)> {
+        let all = [
+            ("config_dir", Some(&self.config_dir)),
+            ("state_dir", Some(&self.state_dir)),
+            ("control_socket", Some(&self.control_socket)),
+            ("env_file", Some(&self.env_file)),
+            ("engine_socket", self.engine_socket.as_ref()),
+            ("xdg_runtime_dir", self.xdg_runtime_dir.as_ref()),
+        ];
+        all.into_iter()
+            .filter_map(|(n, p)| p.map(|p| (n, p.as_path())))
+            .filter(|(_, p)| !p.is_absolute())
+            .collect()
+    }
+
     pub fn with_xdg_runtime_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.xdg_runtime_dir = Some(path.into());
         self
     }
 }
 
-/// Whether a bind mount's host path is a folder or a file.
+/// Whether a bind mount's host path, or a covered path, is a folder or a
+/// file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostKind {
     Directory,
     File,
 }
 
+/// Something `apply` will create on the host: a mount point in the
+/// enclosing bind mount's folder. Validation creates nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToCreate {
+    pub path: PathBuf,
+    pub kind: HostKind,
+}
+
 /// What validation found for one mount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MountCheck {
-    /// A bind mount (`rw`, `ro`): the path that will really be mounted.
+    /// A bind mount (`rw`, `ro`).
     Bind {
+        /// The path that will really be mounted.
         resolved: PathBuf,
         kind: HostKind,
         /// Credential locations the mount covers (only with `sensitive`).
         credentials: Vec<PathBuf>,
+        /// Mount point to create in the enclosing bind mount's folder,
+        /// missing parents first. Empty when there is nothing to create.
+        to_create: Vec<ToCreate>,
     },
-    /// Not checked yet: volume, hidden and redacted mounts.
-    Unchecked,
+    /// A volume. `to_create` as for `Bind`.
+    Volume { to_create: Vec<ToCreate> },
+    /// A `hidden` or `redacted` mount: the host path it covers.
+    Covered {
+        host: PathBuf,
+        /// Index of the enclosing bind mount that brings the path in.
+        enclosing: usize,
+        kind: HostKind,
+    },
 }
 
 /// A parsed mount plus what validation found.
@@ -128,10 +165,10 @@ pub struct ValidatedMount {
 }
 
 /// Something allowed that is probably not what was meant. Never stops
-/// `apply`. No check produces one yet.
+/// `apply`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Warning {
-    /// Where, such as `mounts[1]`.
+    /// Where, such as `mounts[1].mode`.
     pub path: String,
     pub message: String,
 }
@@ -144,6 +181,14 @@ pub struct Validated {
     pub warnings: Vec<Warning>,
 }
 
+/// A bind mount whose host path passed steps 1 to 4 and the tiers.
+#[derive(Debug, Clone)]
+pub(crate) struct Bound {
+    pub resolved: PathBuf,
+    pub kind: HostKind,
+    pub credentials: Vec<PathBuf>,
+}
+
 /// Validate `env` against the host, reporting every problem found.
 /// Reads the host through `fs` and never changes it.
 pub fn validate(
@@ -152,50 +197,65 @@ pub fn validate(
     fs: &dyn HostFs,
 ) -> Result<Validated, ConfigErrors> {
     let mut errors = Vec::new();
-    let mut mounts = Vec::new();
     let mut warnings = Vec::new();
+
+    let bad_inputs = inputs.not_absolute();
+    for (name, path) in &bad_inputs {
+        errors.push(ConfigError::new(
+            format!("inputs.{name}"),
+            None,
+            format!(
+                "`{}` is not an absolute path; refused, because nothing can be checked against a relative path",
+                shown(path)
+            ),
+        ));
+    }
+
+    // Host paths, tiers.
+    let mut bound: Vec<Option<Bound>> = vec![None; env.mounts.len()];
     for (i, mount) in env.mounts.iter().enumerate() {
-        let check = match mount {
-            Mount::Bind {
-                host,
-                at,
-                access,
-                sensitive,
-            } => match check_bind_host(host, inputs, fs).and_then(|check| {
+        let Mount::Bind {
+            host,
+            at,
+            access,
+            sensitive,
+        } = mount
+        else {
+            continue;
+        };
+        let result = if let Some((name, _)) = bad_inputs.first() {
+            Err(format!(
+                "`{}` is refused: the input `{name}` is not an absolute path, so the protected locations cannot be checked",
+                host.as_str()
+            ))
+        } else {
+            check_bind_host(host, inputs, fs).and_then(|b| {
                 let info = MountInfo {
                     written: host.as_str(),
                     at: at.as_str(),
                     access: *access,
                     sensitive: *sensitive,
                 };
-                with_tiers(fs, inputs, check, &info)
-            }) {
-                Ok(check) => {
-                    if let MountCheck::Bind { credentials, .. } = &check
-                        && *sensitive
-                        && credentials.is_empty()
-                    {
-                        warnings.push(Warning {
-                            path: format!("mounts[{i}].sensitive"),
-                            message: format!(
-                                "`sensitive = true` but `{}` covers no credential location; remove it, so the flag does not outlive its reason",
-                                host.as_str()
-                            ),
-                        });
-                    }
-                    check
-                }
-                Err(message) => {
-                    errors.push(ConfigError::new(format!("mounts[{i}].host"), None, message));
-                    continue;
-                }
-            },
-            _ => MountCheck::Unchecked,
+                with_tiers(fs, inputs, b, &info)
+            })
         };
-        mounts.push(ValidatedMount {
-            mount: mount.clone(),
-            check,
-        });
+        match result {
+            Ok(b) => {
+                if *sensitive && b.credentials.is_empty() {
+                    warnings.push(Warning {
+                        path: format!("mounts[{i}].sensitive"),
+                        message: format!(
+                            "`sensitive = true` but `{}` covers no credential location; remove it, so the flag does not outlive its reason",
+                            host.as_str()
+                        ),
+                    });
+                }
+                bound[i] = Some(b);
+            }
+            Err(message) => {
+                errors.push(ConfigError::new(format!("mounts[{i}].host"), None, message));
+            }
+        }
     }
     if inputs.engine_socket.is_none() && env.mounts.iter().any(|m| matches!(m, Mount::Bind { .. }))
     {
@@ -204,18 +264,50 @@ pub fn validate(
             message: "the engine's socket path is not known, so the engine's own socket could not be checked against bind mounts; the engine folders are still checked".into(),
         });
     }
-    match ConfigErrors::from_vec(errors) {
-        Some(errors) => Err(errors),
-        None => Ok(Validated { mounts, warnings }),
+
+    // Container paths, nesting, hidden and redacted, mount points.
+    let extras = nesting::check(fs, &env.mounts, &bound, &mut errors, &mut warnings);
+
+    if let Some(errors) = ConfigErrors::from_vec(errors) {
+        return Err(errors);
     }
+    let mut mounts = Vec::new();
+    for (i, mount) in env.mounts.iter().enumerate() {
+        let check = match (mount, &bound[i], &extras[i]) {
+            (Mount::Bind { .. }, Some(b), Extra::ToCreate(to_create)) => MountCheck::Bind {
+                resolved: b.resolved.clone(),
+                kind: b.kind,
+                credentials: b.credentials.clone(),
+                to_create: to_create.clone(),
+            },
+            (Mount::Volume { .. }, _, Extra::ToCreate(to_create)) => MountCheck::Volume {
+                to_create: to_create.clone(),
+            },
+            (
+                Mount::Hidden { .. } | Mount::Redacted { .. },
+                _,
+                Extra::Covered {
+                    host,
+                    enclosing,
+                    kind,
+                },
+            ) => MountCheck::Covered {
+                host: host.clone(),
+                enclosing: *enclosing,
+                kind: *kind,
+            },
+            _ => continue,
+        };
+        mounts.push(ValidatedMount {
+            mount: mount.clone(),
+            check,
+        });
+    }
+    Ok(Validated { mounts, warnings })
 }
 
 /// Host path steps 1 to 4 of the spec. The error is the message.
-fn check_bind_host(
-    host: &HostPath,
-    inputs: &Inputs,
-    fs: &dyn HostFs,
-) -> Result<MountCheck, String> {
+fn check_bind_host(host: &HostPath, inputs: &Inputs, fs: &dyn HostFs) -> Result<Bound, String> {
     let written = host.as_str();
     let expanded = expand_tilde(written, inputs.home.as_deref())?;
 
@@ -265,7 +357,7 @@ fn check_bind_host(
         ))
     })?;
 
-    Ok(MountCheck::Bind {
+    Ok(Bound {
         resolved,
         kind,
         credentials: Vec::new(),
@@ -351,18 +443,9 @@ pub(crate) fn shown(path: &Path) -> String {
 fn with_tiers(
     fs: &dyn HostFs,
     inputs: &Inputs,
-    check: MountCheck,
+    mut bound: Bound,
     info: &MountInfo<'_>,
-) -> Result<MountCheck, String> {
-    match check {
-        MountCheck::Bind { resolved, kind, .. } => {
-            let credentials = tiers::check(fs, inputs, &resolved, info)?;
-            Ok(MountCheck::Bind {
-                resolved,
-                kind,
-                credentials,
-            })
-        }
-        other => Ok(other),
-    }
+) -> Result<Bound, String> {
+    bound.credentials = tiers::check(fs, inputs, &bound.resolved, info)?;
+    Ok(bound)
 }
