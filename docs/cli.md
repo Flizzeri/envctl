@@ -8,8 +8,8 @@ files. In phase 1 the CLI does the work itself. When the daemon arrives,
 the commands keep their meaning and become clients of its control socket.
 
 What `apply` asks the container engine to do (resource names, volumes,
-the exact engine commands) is the engine layer's job and is specified
-separately. This document says what each command must achieve and what it
+the exact engine commands) is the engine layer's job; see
+[The engine layer](engine.md). This document says what each command must achieve and what it
 refuses.
 
 ## Where envctl keeps its files
@@ -112,7 +112,10 @@ Shows what `apply` would do, and saves it.
 3. **Compare it with what was last applied,** and sort every difference by
    what it costs, as in [Changes and their cost](architecture.md#changes-and-their-cost):
    - **live**, with no interruption: the allow-list;
-   - **restart**, where the workspace is recreated: mounts;
+   - **restart**, where the workspace is recreated: mounts, and any
+     mount point still missing on the host. Mount points are work to do,
+     not state: they are never compared with the record, and the change
+     goes away once `apply` has created them;
    - **rebuild**: the image.
 4. **Print the plan.** It shows:
    - the changes, grouped by cost;
@@ -128,7 +131,8 @@ Shows what `apply` would do, and saves it.
 5. **Save the plan** in the environment's state folder. The plan saved is
    the desired environment, resolved paths included, not the printed text.
 
-With nothing to change, `plan` says so and saves nothing.
+With nothing to change, `plan` says so and saves nothing. If an earlier
+plan was saved, it is removed, and `plan` says so.
 
 ## `envctl apply <name>`
 
