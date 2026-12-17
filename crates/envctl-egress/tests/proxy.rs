@@ -85,10 +85,12 @@ impl Dialer for FakeDialer {
     }
 }
 
-/// A client stream that counts the bytes the proxy reads from it.
+/// A client stream that counts the bytes the proxy reads from it, and how
+/// many it had read when it first wrote (that is, before it refused).
 struct Counting {
     inner: UnixStream,
     read: Arc<AtomicUsize>,
+    read_at_first_write: Arc<AtomicUsize>,
 }
 
 impl Read for Counting {
@@ -100,6 +102,12 @@ impl Read for Counting {
 }
 impl Write for Counting {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let _ = self.read_at_first_write.compare_exchange(
+            usize::MAX,
+            self.read.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
         self.inner.write(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -111,6 +119,7 @@ impl Stream for Counting {
         Ok(Box::new(Counting {
             inner: self.inner.try_clone()?,
             read: self.read.clone(),
+            read_at_first_write: self.read_at_first_write.clone(),
         }))
     }
     fn shutdown_write(&self) -> io::Result<()> {
@@ -124,6 +133,9 @@ impl Stream for Counting {
     }
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.inner.set_write_timeout(timeout)
+    }
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.inner.set_nonblocking(nonblocking)
     }
 }
 
@@ -435,9 +447,11 @@ fn a_head_over_the_cap_is_400_and_the_proxy_stops_reading_at_the_cap() {
     request.extend(std::iter::repeat_n(b'a', 40_000));
     let (mut client, proxy_end) = pair();
     let read = Arc::new(AtomicUsize::new(0));
+    let read_at_refusal = Arc::new(AtomicUsize::new(usize::MAX));
     let counting = Counting {
         inner: proxy_end,
         read: read.clone(),
+        read_at_first_write: read_at_refusal.clone(),
     };
     let mut reader = client.try_clone().unwrap();
     let writer = thread::spawn(move || {
@@ -456,7 +470,10 @@ fn a_head_over_the_cap_is_400_and_the_proxy_stops_reading_at_the_cap() {
     reader.read_to_end(&mut response).unwrap();
     writer.join().unwrap();
     assert_refused(&outcome, &response, 400, "-", "-", "16384");
-    assert_eq!(read.load(Ordering::SeqCst), 16 * 1024);
+    // The head was not buffered past the cap. Afterwards the proxy reads and
+    // discards what the client still sends (bounded), so a total read count
+    // would include that.
+    assert_eq!(read_at_refusal.load(Ordering::SeqCst), 16 * 1024);
     assert!(resolver.calls().is_empty());
 }
 
@@ -778,7 +795,10 @@ fn assert_head_timeout(outcome: &Outcome, response: &[u8]) {
     );
 }
 
-/// Run `handle` on a client whose request is written by `send`, and time it.
+/// Run `handle` on a client whose request is written by `send`. Returns the
+/// outcome, the response, and the time from the start until the first byte of
+/// the response reached the client (the proxy may keep the connection open a
+/// while longer, to let the client finish sending).
 fn timed_head(
     send: impl FnOnce(UnixStream) + Send,
 ) -> (Outcome, Vec<u8>, Duration, FakeResolver, FakeDialer) {
@@ -790,10 +810,23 @@ fn timed_head(
     thread::scope(|s| {
         let writer = s.spawn(move || send(client));
         let start = Instant::now();
+        let response = s.spawn(move || {
+            let mut response = Vec::new();
+            let mut first = None;
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = reader.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                first.get_or_insert_with(Instant::now);
+                response.extend_from_slice(&chunk[..n]);
+            }
+            (response, first)
+        });
         let outcome = handle(proxy_end, &policy, &resolver, &dialer, SHORT);
-        let elapsed = start.elapsed();
-        let mut response = Vec::new();
-        reader.read_to_end(&mut response).unwrap();
+        let (response, first) = response.join().unwrap();
+        let elapsed = first.map_or(Duration::ZERO, |f| f - start);
         writer.join().unwrap();
         (outcome, response, elapsed, resolver, dialer)
     })
@@ -804,7 +837,7 @@ fn a_silent_client_gets_408_at_the_head_deadline() {
     let (outcome, response, elapsed, resolver, dialer) = timed_head(|client| {
         // Hold the connection open and say nothing until the proxy hangs up.
         thread::sleep(HEAD + Duration::from_millis(700));
-        drop(client);
+        let _ = client.shutdown(std::net::Shutdown::Write);
     });
     assert_head_timeout(&outcome, &response);
     assert_between(elapsed, HEAD);
@@ -1043,4 +1076,84 @@ fn a_slow_reader_that_keeps_taking_bytes_is_not_idle() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+// ---- lingering close ----
+
+const LINGER: Duration = Duration::from_secs(2);
+
+#[test]
+fn a_client_still_sending_early_data_reads_the_whole_403() {
+    // After a refused CONNECT a client may already be sending its TLS bytes.
+    // Closing with those unread would reset the connection on Linux and the
+    // client would lose the refusal.
+    let (mut client, proxy_end) = pair();
+    let mut reader = client.try_clone().unwrap();
+    let resolver = FakeResolver::addrs(&["1.1.1.1:443"]);
+    let (dialer, _up) = FakeDialer::upstream();
+    let policy = policy(&["example.com"]);
+    let outcome = thread::scope(|s| {
+        let writer = s.spawn(move || {
+            client.write_all(&connect("evil.example:443")).unwrap();
+            client.write_all(&vec![0x16u8; 1024 * 1024]).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+        });
+        let outcome = handle(proxy_end, &policy, &resolver, &dialer, LONG);
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).unwrap();
+        writer.join().unwrap();
+        assert_refused(
+            &outcome,
+            &response,
+            403,
+            "CONNECT",
+            "evil.example:443",
+            "not on the allow-list",
+        );
+        outcome
+    });
+    assert!(matches!(outcome, Outcome::Refused { status: 403, .. }));
+}
+
+#[test]
+fn a_refused_client_that_keeps_sending_forever_is_closed_at_the_deadline() {
+    let (mut client, proxy_end) = pair();
+    let mut reader = client.try_clone().unwrap();
+    let resolver = FakeResolver::addrs(&["1.1.1.1:443"]);
+    let (dialer, _up) = FakeDialer::upstream();
+    let policy = policy(&["example.com"]);
+    let (elapsed, response) = thread::scope(|s| {
+        let writer = s.spawn(move || {
+            client.write_all(&connect("evil.example:443")).unwrap();
+            // Slow enough that 1 MiB takes far longer than the deadline, and
+            // each read finds data: only a total deadline can end this.
+            while client.write_all(&[0u8; 1024]).is_ok() {
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let start = Instant::now();
+        handle(proxy_end, &policy, &resolver, &dialer, LONG);
+        let elapsed = start.elapsed();
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).unwrap();
+        writer.join().unwrap();
+        (elapsed, response)
+    });
+    assert_between(elapsed, LINGER);
+    assert_eq!(parse_response(&response).status, 403);
+}
+
+#[test]
+fn a_refused_client_that_goes_quiet_without_closing_is_closed_at_the_deadline() {
+    let (mut client, proxy_end) = pair();
+    let resolver = FakeResolver::addrs(&["1.1.1.1:443"]);
+    let (dialer, _up) = FakeDialer::upstream();
+    let policy = policy(&["example.com"]);
+    client.write_all(&connect("evil.example:443")).unwrap();
+    let start = Instant::now();
+    handle(proxy_end, &policy, &resolver, &dialer, LONG);
+    assert_between(start.elapsed(), LINGER);
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).unwrap();
+    assert_eq!(parse_response(&response).status, 403);
 }

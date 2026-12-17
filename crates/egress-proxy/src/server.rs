@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use envctl_egress::{Dialer, Host, Limits, Resolver, Stream, handle, write_refusal};
+use envctl_egress::{
+    Dialer, Host, Limits, Resolver, Stream, discard_pending, handle, write_refusal,
+};
 
 use crate::cap::ConnectionLimit;
 use crate::log::{accept_error_line, connection_line, now_ms};
@@ -65,6 +67,11 @@ impl Server {
                 "the proxy is at its limit of {} connections; try again shortly",
                 self.limit.max()
             );
+            // Read what is already waiting, so closing does not reset the
+            // connection and cost the client its response. This thread must
+            // not block, so no waiting for more: data that arrives after
+            // this can still cause a reset on Linux.
+            discard_pending(&mut stream);
             let outcome = write_refusal(&mut stream, "-", "-", 503, &reason);
             (self.log)(connection_line(now_ms(), peer, &outcome, started.elapsed()));
             return None;

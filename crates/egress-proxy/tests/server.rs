@@ -129,3 +129,25 @@ fn a_handler_that_panics_still_releases_its_slot() {
     assert_eq!(server.limit.running(), 0);
     assert!(server.limit.try_acquire().is_some());
 }
+
+#[test]
+fn at_the_cap_a_client_that_already_sent_its_head_still_reads_the_whole_503() {
+    let (server, _lines) = server("", 1);
+    let _held = server.limit.try_acquire().unwrap();
+    let (mut client, proxy_end) = pair();
+    // The head and some early bytes are already waiting when the proxy
+    // answers; closing with them unread would reset the connection on Linux.
+    client
+        .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        .unwrap();
+    client.write_all(&[0x16u8; 2048]).unwrap();
+    assert!(server.dispatch(proxy_end, peer()).is_none());
+    let mut got = Vec::new();
+    client.read_to_end(&mut got).unwrap();
+    let text = String::from_utf8(got).unwrap();
+    assert!(
+        text.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+        "{text}"
+    );
+    assert!(text.ends_with("try again shortly\n"), "{text}");
+}

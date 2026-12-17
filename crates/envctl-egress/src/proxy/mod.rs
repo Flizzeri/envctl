@@ -29,6 +29,8 @@ pub trait Stream: Read + Write + Send {
     fn shutdown_both(&self) -> io::Result<()>;
     /// Limit how long one read may block. `None` blocks without limit.
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+    /// Make reads return `WouldBlock` instead of waiting, or undo that.
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
     /// Limit how long one write may block. `None` blocks without limit.
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
 }
@@ -49,6 +51,9 @@ impl Stream for TcpStream {
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         TcpStream::set_write_timeout(self, timeout)
     }
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        TcpStream::set_nonblocking(self, nonblocking)
+    }
 }
 
 impl Stream for UnixStream {
@@ -66,6 +71,9 @@ impl Stream for UnixStream {
     }
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         UnixStream::set_write_timeout(self, timeout)
+    }
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        UnixStream::set_nonblocking(self, nonblocking)
     }
 }
 
@@ -194,15 +202,68 @@ pub fn write_refusal(
     }
 }
 
+/// How long to keep reading from a refused client, in total.
+const LINGER_DEADLINE: Duration = Duration::from_secs(2);
+/// How much to read from a refused client before giving up.
+const LINGER_LIMIT: u64 = 1024 * 1024;
+
+/// Throw away what the client has already sent and the proxy has not read,
+/// without waiting for more. For a caller that must not block, such as the
+/// accept loop answering 503: closing a socket with unread input makes Linux
+/// send a reset, and the client would lose the response. Data that arrives
+/// after this can still cause a reset; this only narrows the window.
+pub fn discard_pending(client: &mut dyn Stream) {
+    if client.set_nonblocking(true).is_err() {
+        return;
+    }
+    let mut buf = [0u8; 16 * 1024];
+    let mut discarded = 0;
+    // Bounded, so a flood arriving as fast as it is read cannot hold this up.
+    while discarded < LINGER_LIMIT {
+        match client.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => discarded += n as u64,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    let _ = client.set_nonblocking(false);
+}
+
+/// After a refusal has been written: read and discard what the client is
+/// still sending until it closes, until [`LINGER_LIMIT`] bytes have gone, or
+/// until [`LINGER_DEADLINE`] has passed in total, whichever is first. Closing
+/// a socket that has unread input makes Linux send a reset, and the client
+/// would lose the response it has not read yet.
+fn linger(client: &mut dyn Stream) {
+    let deadline = Instant::now() + LINGER_DEADLINE;
+    let mut buf = [0u8; 16 * 1024];
+    let mut discarded = 0;
+    while discarded < LINGER_LIMIT {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || client.set_read_timeout(Some(remaining)).is_err() {
+            break;
+        }
+        match client.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => discarded += n as u64,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
 /// Answer with an error status, close, and say what happened.
 fn refuse(client: &mut Box<dyn Stream>, method: &str, target: &str, failure: Failure) -> Outcome {
-    write_refusal(
+    let outcome = write_refusal(
         &mut **client,
         method,
         target,
         failure.status,
         &failure.reason,
-    )
+    );
+    linger(&mut **client);
+    outcome
 }
 
 /// Resolve, check and dial. The dialled address is the one that was checked.
