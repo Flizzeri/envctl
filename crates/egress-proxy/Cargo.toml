@@ -1,0 +1,25 @@
+[package]
+name = "egress-proxy"
+version = "0.1.0"
+description = "The envctl egress proxy: serves CONNECT and plain-HTTP requests under an allow-list"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "egress-proxy"
+path = "src/main.rs"
+
+[dependencies]
+envctl-egress = { path = "../envctl-egress" }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+signal-hook = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }

@@ -12,6 +12,20 @@ check:
     @cargo deny --version >/dev/null 2>&1 || { echo "error: cargo-deny is not installed; install it with 'cargo install cargo-deny --locked' and re-run" >&2; exit 1; }
     cargo deny check
 
+# Run the workspace tests on Linux, in a rootless podman container (default
+# connection only). The repo is mounted read-only; the target directory and
+# the cargo registry live on named volumes, so the macOS target/ is untouched
+# and reruns are fast. rust-toolchain.toml picks the toolchain.
+test-linux:
+    podman run --rm \
+        --volume "{{justfile_directory()}}:/src:ro" \
+        --volume envctl-linux-target:/target \
+        --volume envctl-linux-cargo:/usr/local/cargo/registry \
+        --env CARGO_TARGET_DIR=/target \
+        --workdir /src \
+        docker.io/library/rust:1 \
+        cargo test --workspace --locked --no-fail-fast
+
 # Format all crates.
 fmt:
     cargo fmt --all
