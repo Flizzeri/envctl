@@ -6,6 +6,7 @@ mod model;
 mod nesting;
 mod parse;
 mod protected;
+mod redact;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod tiers;
@@ -33,6 +34,7 @@ pub fn parse(input: &str) -> Result<Environment, ConfigErrors> {
 }
 
 pub use protected::{Match, ProtectedLocation, credential_locations, refused_locations};
+pub use redact::{HIDDEN_NOTE, RedactError, redact, shown_but_absent};
 pub use validate::{
     HostKind, Inputs, MountCheck, Platform, ToCreate, Validated, ValidatedMount, Warning, validate,
 };

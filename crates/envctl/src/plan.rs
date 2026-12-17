@@ -8,6 +8,7 @@ use crate::diff::{self, Change, Cost};
 use crate::envfile::Target;
 use crate::machine::unreachable;
 use crate::preflight::preflight;
+use crate::redacted;
 use crate::report::{ErrorItem, WarningItem, write_errors};
 use crate::run::{Context, check_target};
 use crate::sshcfg::{self, IncludeCheck};
@@ -156,6 +157,8 @@ fn build(name_arg: &str, ctx: &Context<'_>) -> Result<PlanReport, Vec<ErrorItem>
     if !conflicts.is_empty() {
         return Err(conflicts);
     }
+    // A redacted file that cannot be read with certainty refuses the plan.
+    let redaction_warnings = redacted::check(&desired.workspace.mounts)?;
     // Only now is the engine asked, and nothing is written before it answers.
     preflight(ctx.runner).map_err(|e| refused("podman", e))?;
     if let Some(machine) = &checked.machine {
@@ -191,6 +194,7 @@ fn build(name_arg: &str, ctx: &Context<'_>) -> Result<PlanReport, Vec<ErrorItem>
         .iter()
         .map(WarningItem::from)
         .collect();
+    warnings.extend(redaction_warnings);
     let ssh_config = checked.dirs.state.join("ssh_config");
     let (include_missing, include_line) = match sshcfg::check(&checked.dirs.home, &ssh_config) {
         IncludeCheck::Present => (false, None),
@@ -718,6 +722,82 @@ mod tests {
             assert!(!r.err.is_empty());
             assert_eq!(std::fs::read_to_string(&old).unwrap(), "OLD");
         }
+    }
+
+    const WITH_ENV: &str = r#"
+envctl = 1
+name = "proj"
+mounts = [
+  { host = "~/code", at = "/work", mode = "rw" },
+  { at = "/work/.env", mode = "redacted", show = ["PORT", "GONE"] },
+]
+"#;
+
+    fn with_env_file(content: &[u8]) -> Machine {
+        let m = machine("proj.toml", WITH_ENV);
+        std::fs::write(m.home.join("code/.env"), content).unwrap();
+        m
+    }
+
+    #[test]
+    fn a_redacted_file_that_cannot_be_read_refuses_the_plan_and_keeps_the_old_one() {
+        let secret = "hunter2-distinct";
+        for (content, line) in [
+            (format!("A=1\nPORT=1\n{secret} oops\n"), "line 3"),
+            (format!("A=\"{secret}\nB=1\n"), "line 1"),
+        ] {
+            let m = with_env_file(content.as_bytes());
+            let old = with_old_plan(&m);
+            let r = plan(&m, &[]);
+            assert_eq!(r.code, 1, "{}", r.out);
+            assert_eq!(r.out, "");
+            assert!(r.err.contains("/work/.env"), "{}", r.err);
+            assert!(
+                r.err
+                    .contains(&m.home.join("code/.env").display().to_string()),
+                "{}",
+                r.err
+            );
+            assert!(r.err.contains(line), "{}", r.err);
+            assert!(!r.err.contains(secret), "{}", r.err);
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), "OLD");
+            let j = plan(&m, &["--json"]);
+            assert_eq!(json(&j)["ok"], false);
+            assert!(!j.out.contains(secret), "{}", j.out);
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), "OLD");
+        }
+    }
+
+    #[test]
+    fn a_redacted_file_over_one_mebibyte_refuses_the_plan() {
+        let m = with_env_file(&vec![b'#'; 1024 * 1024 + 1]);
+        let r = plan(&m, &[]);
+        assert_eq!(r.code, 1, "{}", r.out);
+        assert!(r.err.contains("/work/.env"), "{}", r.err);
+        assert!(!env_dir(&m).join("plan.json").exists());
+    }
+
+    #[test]
+    fn a_good_redacted_file_plans_and_an_absent_shown_name_is_a_warning() {
+        let m = with_env_file(b"# note\nPORT=1\nSECRET=x\n");
+        let r = plan(&m, &[]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(env_dir(&m).join("plan.json").exists());
+        assert!(
+            r.out.contains("warning: mount at /work/.env:") && r.out.contains("`GONE`"),
+            "{}",
+            r.out
+        );
+        assert!(!r.out.contains("`PORT`"), "{}", r.out);
+        let v = json(&plan(&m, &["--json"]));
+        let w: Vec<_> = v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["message"].as_str().unwrap().contains("`GONE`"))
+            .collect();
+        assert_eq!(w.len(), 1, "{v}");
+        assert_eq!(w[0]["path"], "mount at /work/.env");
     }
 
     #[test]

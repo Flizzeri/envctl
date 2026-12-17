@@ -12,6 +12,7 @@ pub mod machine;
 pub mod names;
 pub mod plan;
 pub mod preflight;
+pub mod redacted;
 pub mod report;
 pub mod run;
 pub mod sshcfg;
