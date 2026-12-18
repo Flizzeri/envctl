@@ -241,6 +241,8 @@ starts with `mcp__`. It runs as `envctl-hook`.
 - It reads the hook's JSON on standard input, at most 1 MiB, within 5 s.
 - **Exit 0 allows** a name on the list above, or a name that doesn't start
   with `mcp__`, which isn't the gate's business.
+  A name that starts with `mcp__` in any case, or after leading blanks,
+  counts as an MCP name, so `MCP__x` is blocked rather than waved through.
 - **Exit 2 blocks** everything else, with one line on standard error that
   the model sees. That includes input it can't read, that isn't JSON, or
   that has no string `tool_name`.
