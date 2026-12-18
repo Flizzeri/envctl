@@ -1,6 +1,7 @@
 # The envctl command line
 
-> **Status: specified.** Agreed, not yet implemented.
+> **Status: implemented.** Not yet run against real containers: that needs
+> the workspace image, which doesn't exist yet.
 
 This document specifies the `envctl` commands of phase 1: `validate`,
 `plan`, `apply`, `up`, `down` and `status`, and where envctl keeps its

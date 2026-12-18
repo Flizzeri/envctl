@@ -1,6 +1,6 @@
 # Hidden and redacted paths
 
-> **Status: specified.** Agreed, not yet implemented.
+> **Status: implemented.**
 
 A `hidden` or `redacted` mount covers a path that a bind mount brings into
 the workspace ([configuration](configuration.md#mounts),

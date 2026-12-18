@@ -1,6 +1,7 @@
 # The engine layer
 
-> **Status: specified.** Agreed, not yet implemented.
+> **Status: implemented.** Not yet run against real containers: that needs
+> the workspace image, which doesn't exist yet.
 
 The engine layer turns a plan ([The envctl command line](cli.md)) into
 containers, networks and volumes, and starts, stops and inspects them. In
