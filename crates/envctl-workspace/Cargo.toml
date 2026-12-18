@@ -20,6 +20,14 @@ name = "envctl-mcp-gate"
 path = "src/bin/envctl-mcp-gate.rs"
 
 [[bin]]
+name = "envctl-runner"
+path = "src/bin/envctl-runner.rs"
+
+[[bin]]
+name = "envctl-run"
+path = "src/bin/envctl-run.rs"
+
+[[bin]]
 name = "envctl-own-file"
 path = "src/bin/envctl-own-file.rs"
 
@@ -29,7 +37,10 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 # "event" for poll (the bounded stdin read), "fs" for openat and friends
 # (own-file), "std" for the std integrations.
-rustix = { workspace = true, features = ["std", "event", "fs"] }
+# "net" for the peer's credentials and file descriptors over the socket,
+# "process" for process-group signals, waitid and the umask.
+rustix = { workspace = true, features = ["std", "event", "fs", "net", "process", "stdio"] }
+signal-hook = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

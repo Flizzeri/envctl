@@ -186,8 +186,12 @@ The runner refuses, and runs nothing, when:
 - **How:** one string is run with `/bin/bash -c`, several as a program
   and its arguments, found in `PATH`. This is how Claude Code calls
   `CLAUDE_CODE_SHELL_PREFIX`.
-- **Where:** in `cwd`, entered as the user it runs as. A folder that user
-  can't enter refuses the request.
+- **Where:** in `cwd`, entered as the user it runs as, never as root: the
+  runner starts its own binary as that user, which enters the folder and
+  then replaces itself with the command. That step refuses to run as
+  root. A folder the user can't enter means nothing runs: the client gets
+  `EXIT 126` and the line `envctl-run: refused: cannot enter <dir> as
+  <user> (<why>)` on its standard error.
 - **Process:** in a new process group, with umask `002` and the client's
   three streams.
 - **Environment:** a fixed base, `PATH`, `HOME`, `USER`, `LOGNAME`,
@@ -198,7 +202,7 @@ The runner refuses, and runs nothing, when:
   `GIT_EDITOR`. Nothing else from the client passes, so no `CLAUDE_CODE_*`
   variable and no sign-in reaches the command.
 - **If it can't start** as that user, nothing runs, and the client is
-  told why.
+  told why the same way, with `EXIT 126`.
 
 ### While it runs
 

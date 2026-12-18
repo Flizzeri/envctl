@@ -16,7 +16,7 @@ pub const MAX_REQUEST: u32 = 1 << 20;
 pub const GATE_PATH: &str = "/usr/local/libexec/envctl-mcp-gate";
 
 /// The client's variables that reach the command.
-const FROM_CLIENT: [&str; 8] = [
+pub const FROM_CLIENT: [&str; 8] = [
     "TERM",
     "COLORTERM",
     "COLUMNS",
@@ -234,7 +234,8 @@ impl Identity {
         self.uid()
     }
 
-    fn user(self) -> &'static str {
+    /// The user's name.
+    pub fn user(self) -> &'static str {
         match self {
             Identity::Hook => "envctl-hook",
             Identity::Agent => "agent",
