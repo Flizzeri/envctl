@@ -129,7 +129,9 @@ Shows what `apply` would do, and saves it.
    - every warning;
    - whether the `Include` line is missing.
 5. **Save the plan** in the environment's state folder. The plan saved is
-   the desired environment, resolved paths included, not the printed text.
+   the desired environment, resolved paths included, and the environment
+   file's text, not the printed plan. `apply` refuses if the file's text
+   changed since.
 
 With nothing to change, `plan` says so and saves nothing. If an earlier
 plan was saved, it is removed, and `plan` says so.
@@ -177,11 +179,28 @@ record keeps what was really applied, so the next `plan` shows the rest.
 ## `envctl up <name>` and `envctl down <name>`
 
 - **`up`** starts an applied environment: the proxy first, then the
-  workspace. It refuses an environment that was never applied. It
-  re-validates first and refuses if any resolved path differs from what
-  was applied. A path that moved since `apply` needs a new `plan`.
+  workspace, then the runner, skipping whatever already runs. It refuses
+  an environment that was never applied, or whose container is missing.
+  It re-validates first:
+  - a mount added or removed, or a resolved path that moved since
+    `apply`, refuses: run `plan`;
+  - any other edit since `apply`, such as the allow-list, is a warning.
+    `up` starts what was applied, never the newer file.
+
+  The hidden notes and redacted copies are rewritten just before the
+  workspace starts.
 - **`down`** stops the workspace, then the proxy. Volumes, keys and the
-  record of what was applied stay.
+  record of what was applied stay. It works on an applied environment
+  whose file has been deleted.
+
+**The applied record** keeps the environment file's text as well as what
+was applied. A container that was removed by hand shows in `plan` as a
+restart change, so `plan` and `apply` recreate it. An edit that changes
+only the file's text, such as a comment, is a live change that `apply`
+records without touching the workspace.
+
+A held lock refuses every command but `status`, saying another envctl
+command is working on that environment.
 
 Removing an environment's containers, networks, volumes and state is a
 separate command that asks for confirmation. It is not part of phase 1.
@@ -196,7 +215,12 @@ For one environment, or for all with no name:
   date);
 - the SSH host alias to connect to.
 
-It changes nothing.
+With no name, it lists every environment that has a file or a record. If
+Podman doesn't answer, the containers' state shows as unknown and the rest
+still shows. An environment whose record can't be read shows its error,
+and `status` exits 1.
+
+It changes nothing and takes no lock.
 
 ## Engines
 

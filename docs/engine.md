@@ -207,7 +207,8 @@ applied environment. Nothing else is written to it.
 - **`up`** starts the proxy, then the workspace, then the runner.
 - **`down`** runs `podman stop -t 10` on the workspace, then on the proxy.
 - **`status`** reads `podman ps -a --filter label=envctl.env=<name>`, as
-  JSON, and reports each container's state.
+  JSON, and reports each container's state; with no name, one
+  `podman ps -a --filter label=envctl.managed=1` covers every environment.
 
 ## Not in phase 1
 
