@@ -1,6 +1,7 @@
 # The workspace
 
-> **Status: specified.** Agreed, not yet implemented.
+> **Status: implemented.** First run in a real environment on 2026-12-18,
+> on rootless Podman on macOS.
 
 The workspace is the container the agent works in. This document says
 what its image holds, what envctl writes into it per environment, and what
@@ -227,8 +228,27 @@ The runner refuses, and runs nothing, when:
   start, and creates its socket and log with explicit modes.
 - One thread per connection, and at most 64 at once. Further connections
   are refused, with a reason.
-- Restarting it replaces a stale socket. It refuses to start if
-  `/run/envctl` exists with another owner or mode.
+- It refuses to start if `/run/envctl` exists with another owner or mode.
+- **A socket already at `/run/envctl/runner.sock`:** the runner connects
+  to it before anything else.
+  - If the connection is accepted, another runner is listening. It refuses
+    to start, with `envctl-runner: refused: a runner is already listening
+    on /run/envctl/runner.sock`, and leaves that socket alone.
+  - If the connection is refused, the socket is stale, and it is replaced.
+  - Any other answer refuses to start, with the reason, because it can't
+    tell which it is. So does a path there that isn't a socket.
+- **`envctl-runner --probe`** tells whether a runner is listening. It
+  connects to the socket, sends nothing and closes. It exits:
+  - 0 if a runner accepted the connection;
+  - 1 if none is listening: there's no socket, or the connection is
+    refused;
+  - 2 if it can't tell, with the reason on standard error.
+
+  The runner refuses the probe's connection like any peer that isn't
+  `claude`, and logs it. The engine runs the probe as root to decide
+  whether to start the runner. The socket file alone proves nothing:
+  `/run/envctl` is in the container's own filesystem, so the socket
+  outlives a stopped container.
 
 ## The client
 

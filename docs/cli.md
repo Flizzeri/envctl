@@ -1,7 +1,8 @@
 # The envctl command line
 
-> **Status: implemented.** Not yet run against real containers: that needs
-> the workspace image, which doesn't exist yet.
+> **Status: implemented.** First run against real containers on rootless
+> Podman on macOS, on 2026-12-18: `plan`, `apply`, `status`, `down` and `up`,
+> an SSH login, and a command through the runner and the proxy.
 
 This document specifies the `envctl` commands of phase 1: `validate`,
 `plan`, `apply`, `up`, `down` and `status`, and where envctl keeps its
@@ -184,7 +185,8 @@ record keeps what was really applied, so the next `plan` shows the rest.
 ## `envctl up <name>` and `envctl down <name>`
 
 - **`up`** starts an applied environment: the proxy first, then the
-  workspace, then the runner, skipping whatever already runs. It refuses
+  workspace, then the runner, skipping whatever already runs. The runner
+  counts as running only if it answers on its socket. It refuses
   an environment that was never applied, or whose container is missing.
   It re-validates first:
   - a mount added or removed, or a resolved path that moved since
