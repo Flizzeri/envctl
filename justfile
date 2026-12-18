@@ -53,3 +53,12 @@ spike-check:
     spike/check-t4.sh
     spike/check-t5.sh
     spike/check-t6.sh
+
+# Build the workspace image.
+workspace-image:
+    podman build --file images/workspace/Containerfile --tag localhost/envctl-workspace:dev .
+
+# Check, with a real container, that the workspace image holds what the spec says.
+# Needs the image: run `just workspace-image` first.
+workspace-check:
+    test/workspace/check.sh

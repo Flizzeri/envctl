@@ -699,6 +699,21 @@ fn the_65th_connection_is_refused_with_a_reason() {
 // ---- the log ----
 
 #[test]
+fn the_log_names_the_user_the_gate_and_other_commands_ran_as() {
+    need_root!();
+    let fx = fixture();
+    // Whether the gate's file exists in the fixture does not matter: the user
+    // is chosen from the request before anything starts.
+    let _ = exec(&fx, &["/usr/local/libexec/envctl-mcp-gate"], &[]);
+    let _ = exec(&fx, &["true"], &[]);
+    let log = std::fs::read_to_string(&fx.log).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    assert!(lines[0].contains(" as=envctl-hook argv="), "{log}");
+    assert!(lines[1].contains(" as=agent argv="), "{log}");
+}
+
+#[test]
 fn the_log_has_one_line_per_request_and_cuts_a_long_command() {
     need_root!();
     let fx = fixture();
@@ -710,7 +725,11 @@ fn the_log_has_one_line_per_request_and_cuts_a_long_command() {
     let lines: Vec<&str> = log.lines().collect();
     assert_eq!(lines.len(), 3, "{log}");
     assert!(
-        lines[0].contains(" peer uid 0 ") && lines[0].ends_with("status=0"),
+        lines[2].contains(" as=- "),
+        "a refused request has no user: {log}"
+    );
+    assert!(
+        lines[0].contains(" peer uid 0 as=agent argv=") && lines[0].ends_with("status=0"),
         "{log}"
     );
     let argv = lines[0]

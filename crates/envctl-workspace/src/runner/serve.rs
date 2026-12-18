@@ -36,11 +36,11 @@ struct Shared {
 }
 
 impl Shared {
-    fn log(&self, peer_uid: u32, argv: &[String], cwd: &str, status: &str) {
+    fn log(&self, peer_uid: u32, user: Option<&str>, argv: &[String], cwd: &str, status: &str) {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let line = log_line(&utc_timestamp(secs), peer_uid, argv, cwd, status);
+        let line = log_line(&utc_timestamp(secs), peer_uid, user, argv, cwd, status);
         let mut file = self.log.lock().unwrap_or_else(PoisonError::into_inner);
         // A log that cannot be written must not stop the runner.
         let _ = file.write_all(line.as_bytes());
@@ -235,7 +235,7 @@ fn accept(shared: &Arc<Shared>, conn: UnixStream) {
 }
 
 fn refuse_now(shared: &Shared, conn: &UnixStream, peer_uid: u32, why: String) {
-    shared.log(peer_uid, &[], "", &format!("refused: {why}"));
+    shared.log(peer_uid, None, &[], "", &format!("refused: {why}"));
     // Never wait on a peer that does not read.
     let _ = conn.set_write_timeout(Some(Duration::from_secs(2)));
     let _ = (&*conn).write_all(Reply::Refused(why).render().as_bytes());
@@ -244,12 +244,13 @@ fn refuse_now(shared: &Shared, conn: &UnixStream, peer_uid: u32, why: String) {
 fn handle(shared: &Shared, conn: &UnixStream, peer_uid: u32) {
     let mut argv = Vec::new();
     let mut cwd = String::new();
-    let (status, reply) = match serve(shared, conn, &mut argv, &mut cwd) {
+    let mut user = None;
+    let (status, reply) = match serve(shared, conn, &mut argv, &mut cwd, &mut user) {
         Ok(code) => (code.to_string(), Reply::Exit(code)),
         Err(Refusal(why)) => (format!("refused: {why}"), Reply::Refused(why)),
     };
     // The log first, so a client that has its reply can read the line.
-    shared.log(peer_uid, &argv, &cwd, &status);
+    shared.log(peer_uid, user, &argv, &cwd, &status);
     let _ = (&*conn).write_all(reply.render().as_bytes());
 }
 
@@ -262,6 +263,7 @@ fn serve(
     conn: &UnixStream,
     argv: &mut Vec<String>,
     cwd: &mut String,
+    logged_user: &mut Option<&'static str>,
 ) -> Result<i32, Refusal> {
     let config = &shared.config;
     let (request, [stdin, stdout, stderr]) = read_request(conn, config.request_timeout)?;
@@ -271,6 +273,7 @@ fn serve(
     let identity = runs_as(&request);
     let ids = config.ids(identity);
     let user = identity.user();
+    *logged_user = Some(user);
     let (program, args) = command_line(&request);
     let env = environment(identity, &request.env, &config.env);
     // The command is started by the runner's own binary, which is already

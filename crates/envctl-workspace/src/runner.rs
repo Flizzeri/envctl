@@ -178,14 +178,25 @@ pub fn cut_at(text: &str, max: usize) -> &str {
 }
 
 /// One line of the log, newline included.
-pub fn log_line(time: &str, peer_uid: u32, argv: &[String], cwd: &str, status: &str) -> String {
+///
+/// `user` is the user the command ran as, or `None` for a request refused
+/// before one was chosen, which is logged as `-`.
+pub fn log_line(
+    time: &str,
+    peer_uid: u32,
+    user: Option<&str>,
+    argv: &[String],
+    cwd: &str,
+    status: &str,
+) -> String {
     // JSON keeps the line whole: it escapes newlines. The status is free
     // text, so its line breaks become spaces.
     let argv = serde_json::to_string(argv).unwrap_or_default();
     let cwd = serde_json::to_string(cwd).unwrap_or_default();
     let status = status.replace(['\n', '\r'], " ");
     format!(
-        "{time} peer uid {peer_uid} argv={} cwd={cwd} status={status}\n",
+        "{time} peer uid {peer_uid} as={} argv={} cwd={cwd} status={status}\n",
+        user.unwrap_or("-"),
         cut_at(&argv, LOG_ARGV_MAX)
     )
 }
@@ -668,19 +679,26 @@ mod tests {
         let line = log_line(
             "2001-09-09T01:46:40Z",
             1001,
+            Some("agent"),
             &["ls".into(), "-l".into()],
             "/work",
             "0",
         );
         assert_eq!(
             line,
-            "2001-09-09T01:46:40Z peer uid 1001 argv=[\"ls\",\"-l\"] cwd=\"/work\" status=0\n"
+            "2001-09-09T01:46:40Z peer uid 1001 as=agent argv=[\"ls\",\"-l\"] cwd=\"/work\" status=0\n"
         );
     }
 
     #[test]
+    fn a_request_refused_before_a_user_was_chosen_is_logged_as_dash() {
+        let line = log_line("t", 1001, None, &[], "", "refused: bad");
+        assert!(line.contains(" peer uid 1001 as=- argv="), "{line}");
+    }
+
+    #[test]
     fn a_long_argv_is_cut_at_500_bytes() {
-        let line = log_line("t", 1, &["x".repeat(600)], "/w", "0");
+        let line = log_line("t", 1, None, &["x".repeat(600)], "/w", "0");
         let argv = line
             .split(" argv=")
             .nth(1)
@@ -689,7 +707,7 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(argv.len(), LOG_ARGV_MAX);
-        let wide = log_line("t", 1, &["é".repeat(400)], "/w", "0");
+        let wide = log_line("t", 1, None, &["é".repeat(400)], "/w", "0");
         let argv = wide
             .split(" argv=")
             .nth(1)
@@ -702,7 +720,14 @@ mod tests {
 
     #[test]
     fn newlines_cannot_split_a_log_line() {
-        let line = log_line("t", 1, &["a\nb".into()], "/w\n/x", "refused: bad\nthing\r");
+        let line = log_line(
+            "t",
+            1,
+            None,
+            &["a\nb".into()],
+            "/w\n/x",
+            "refused: bad\nthing\r",
+        );
         assert_eq!(line.matches('\n').count(), 1, "{line:?}");
         assert!(!line.contains('\r'), "{line:?}");
     }

@@ -16,13 +16,15 @@ document says otherwise.
 | User | uid | Primary group | Other groups | Home | Logs in |
 |---|---|---|---|---|---|
 | `agent` | 1000 | `agent` (1000) | none | `/home/agent`, `0700` | never |
-| `claude` | 1001 | `agent` (1000) | `envctl-run` (1002) | `/home/claude`, `0700`, owned `claude:agent` | by SSH, key only |
-| `envctl-hook` | 1003 | `envctl-hook` (1003) | none | none | never |
+| `claude` | 1001 | `agent` (1000) | `envctl-run` (1002) | `/home/claude`, `0700`, owned `claude:agent`, with `.claude` inside (`0700`, `claude:agent`) | by SSH, key only |
+| `envctl-hook` | 1003 | `envctl-hook` (1003) | none | `/nonexistent`, shell `nologin` | never |
 
 - Ubuntu's own `ubuntu` user (uid 1000) is removed to make room for
   `agent`.
 - Every account has `*` as its password, so none can log in with one.
 - No `sudo` is installed.
+- `/home/claude/.claude` exists in the image so that the volume the engine
+  mounts there takes its owner and mode from it.
 - `claude`'s primary group is `agent`, so files the CLI creates belong to
   `agent`'s group, which `agent` can then write.
 - Only `claude` is in `envctl-run`, the group that may open the runner's
@@ -159,8 +161,9 @@ spawns as `agent`.
 - **Who may use it:** only uid 1001, `claude`, checked by the socket's
   peer credentials. Anyone else is refused before anything is read.
 - **Log:** `/run/envctl/runner.log`, root, `0600`. One line per request:
-  the time, the peer's uid, the command (cut at 500 bytes), the folder,
-  and the exit status or the reason it was refused.
+  the time, the peer's uid, the user the command ran as, the command
+  (cut at 500 bytes), the folder, and the exit status or the reason it
+  was refused.
 
 ### A request
 
