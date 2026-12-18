@@ -34,7 +34,7 @@ fn engine(base: Script, proxy: St, ws: St, socket: &[bool]) -> Script {
         } else {
             s = s.on(&["container", "exists", name], Reply::Says(String::new()));
             s = s.on(
-                &["container", "inspect", "--format", "json", name],
+                &["container", "inspect", name],
                 Reply::Says(ours_json("container", st == St::Running)),
             );
         }
@@ -97,7 +97,7 @@ fn acted(script: &Script) -> Vec<String> {
 fn exists_and_inspect(name: &str) -> [String; 2] {
     [
         format!("podman container exists {name}"),
-        format!("podman container inspect --format json {name}"),
+        format!("podman container inspect {name}"),
     ]
 }
 
@@ -524,7 +524,7 @@ fn up_refuses_a_missing_container_naming_it_and_starts_nothing() {
 fn up_refuses_a_container_that_is_not_ours_and_starts_nothing() {
     let m = applied();
     let base = Script::new().on(
-        &["container", "inspect", "--format", "json", WS],
+        &["container", "inspect", WS],
         Reply::Says(foreign_json("container")),
     );
     let script = engine(base, St::Stopped, St::Stopped, &[false, true]);
@@ -684,7 +684,7 @@ fn down_reports_a_missing_container_and_is_not_an_error() {
 fn down_refuses_a_container_that_is_not_ours_and_stops_nothing() {
     let m = applied();
     let base = Script::new().on(
-        &["container", "inspect", "--format", "json", PROXY],
+        &["container", "inspect", PROXY],
         Reply::Says(foreign_json("container")),
     );
     let script = engine(base, St::Running, St::Running, &[true]);

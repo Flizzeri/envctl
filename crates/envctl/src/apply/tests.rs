@@ -131,10 +131,7 @@ pub(crate) fn engine(existing: &[(&str, &str)], extra: &[(&[&str], Reply)]) -> S
     }
     for (kind, name) in existing {
         s = s.on(&[kind, "exists", name], Reply::Says(String::new()));
-        s = s.on(
-            &[kind, "inspect", "--format", "json", name],
-            Reply::Says(ours_json(kind, true)),
-        );
+        s = s.on(&[kind, "inspect", name], Reply::Says(ours_json(kind, true)));
     }
     for kind in ["network", "volume", "secret", "container"] {
         s = s.on(&[kind, "exists"], Reply::Fails(String::new()));
@@ -1172,10 +1169,7 @@ fn a_resource_that_is_not_ours_is_refused_before_anything_is_stopped_or_made() {
         plan(&m);
         let script = engine(
             ALL,
-            &[(
-                &[kind, "inspect", "--format", "json", name],
-                Reply::Says(foreign_json(kind)),
-            )],
+            &[(&[kind, "inspect", name], Reply::Says(foreign_json(kind)))],
         );
         let r = apply(&m, &script);
         assert_eq!(r.code, 1, "{name}");
@@ -1218,8 +1212,8 @@ fn a_live_change_rewrites_the_list_and_sends_hup_and_creates_stops_and_removes_n
         script.lines(),
         live_lines(&[
             "podman container exists envctl-proj-proxy",
-            "podman container inspect --format json envctl-proj-proxy",
-            "podman container inspect --format json envctl-proj-proxy",
+            "podman container inspect envctl-proj-proxy",
+            "podman container inspect envctl-proj-proxy",
             "podman logs --since 1000000 envctl-proj-proxy",
             "podman kill --signal HUP envctl-proj-proxy",
             "podman logs --since 1000000 envctl-proj-proxy",
@@ -1290,13 +1284,7 @@ fn a_live_change_with_the_proxy_stopped_writes_the_file_and_waits_for_the_next_u
     let script = engine(
         ALL,
         &[(
-            &[
-                "container",
-                "inspect",
-                "--format",
-                "json",
-                "envctl-proj-proxy",
-            ],
+            &["container", "inspect", "envctl-proj-proxy"],
             Reply::Says(stopped),
         )],
     );
@@ -1813,13 +1801,7 @@ fn a_stopped_proxy_that_exists_is_started_not_created() {
     let script = engine(
         &made,
         &[(
-            &[
-                "container",
-                "inspect",
-                "--format",
-                "json",
-                "envctl-proj-proxy",
-            ],
+            &["container", "inspect", "envctl-proj-proxy"],
             Reply::Says(stopped),
         )],
     );

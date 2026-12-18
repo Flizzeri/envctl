@@ -132,7 +132,7 @@ mod tests {
 
     const KINDS: [Kind; 4] = [Kind::Network, Kind::Volume, Kind::Secret, Kind::Container];
 
-    /// What `podman <kind> inspect --format json` prints, with these labels
+    /// What `podman <kind> inspect` prints, with these labels
     /// (`None`: the field is absent). The field is where Podman puts it.
     fn inspected(kind: Kind, labels: Option<&str>) -> String {
         let l = |key: &str| labels.map_or(String::new(), |l| format!(r#","{key}":{l}"#));
@@ -225,6 +225,57 @@ mod tests {
                 ),
                 "{bad}: {e}"
             );
+        }
+    }
+
+    /// What `podman secret inspect <name>` really prints: no `--format`.
+    fn real_secret(env: &str, labels: &str) -> String {
+        format!(
+            r#"[{{"ID":"c1260a5da8422b9c85d3e5cb4","CreatedAt":"2026-12-18T12:36:32.743827721+01:00","UpdatedAt":"2026-12-18T12:36:32.743827721+01:00","Spec":{{"Name":"envctl-{env}-hostkey","Driver":{{"Name":"file","Options":{{"path":"/x"}}}}{labels}}}}}]"#
+        )
+    }
+
+    fn secret_script(output: String) -> Script {
+        let name = "envctl-smoke-hostkey";
+        Script::new()
+            .on(&exists(Kind::Secret, name), Reply::Says(String::new()))
+            .on(&inspect(Kind::Secret, name), Reply::Says(output))
+    }
+
+    #[test]
+    fn the_secret_as_podman_prints_it_is_read_and_checked() {
+        let name = "envctl-smoke-hostkey";
+        let ours = secret_script(real_secret(
+            "smoke",
+            r#","Labels":{"envctl.env":"smoke","envctl.managed":"1"}"#,
+        ));
+        assert_eq!(
+            check_ours(&ours, Kind::Secret, "smoke", name).unwrap(),
+            Presence::Ours
+        );
+        assert_eq!(
+            ours.commands()[1],
+            ["secret", "inspect", "envctl-smoke-hostkey"]
+        );
+        for labels in [
+            r#","Labels":{"envctl.env":"other","envctl.managed":"1"}"#,
+            "",
+        ] {
+            let s = secret_script(real_secret("smoke", labels));
+            let e = check_ours(&s, Kind::Secret, "smoke", name).unwrap_err();
+            assert!(matches!(e, EngineError::NotOurs { .. }), "{labels}: {e}");
+        }
+    }
+
+    #[test]
+    fn output_that_is_not_json_is_refused_for_every_kind() {
+        for kind in KINDS {
+            let s = Script::new()
+                .on(&exists(kind, "n"), Reply::Says(String::new()))
+                .on(&inspect(kind, "n"), Reply::Says("json\n".into()));
+            let e = check_ours(&s, kind, "p", "n").unwrap_err();
+            assert!(matches!(e, EngineError::BadOutput { .. }), "{kind:?}: {e}");
+            assert!(e.to_string().contains("does not guess"), "{e}");
         }
     }
 

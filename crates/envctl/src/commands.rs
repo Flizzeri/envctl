@@ -409,13 +409,7 @@ pub fn exists(kind: Kind, name: &str) -> Vec<String> {
 }
 
 pub fn inspect(kind: Kind, name: &str) -> Vec<String> {
-    vec![
-        kind.word().into(),
-        "inspect".into(),
-        "--format".into(),
-        "json".into(),
-        name.to_owned(),
-    ]
+    vec![kind.word().into(), "inspect".into(), name.to_owned()]
 }
 
 #[cfg(test)]
@@ -842,10 +836,7 @@ mod tests {
             (Kind::Container, "container"),
         ] {
             assert_eq!(exists(kind, "n"), v(&[word, "exists", "n"]));
-            assert_eq!(
-                inspect(kind, "n"),
-                v(&[word, "inspect", "--format", "json", "n"])
-            );
+            assert_eq!(inspect(kind, "n"), v(&[word, "inspect", "n"]));
         }
     }
 
