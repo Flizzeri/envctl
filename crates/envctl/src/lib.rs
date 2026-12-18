@@ -28,3 +28,4 @@ pub mod store;
 #[cfg(test)]
 mod testutil;
 pub mod volumes;
+pub mod workspacefiles;

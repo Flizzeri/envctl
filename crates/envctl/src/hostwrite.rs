@@ -159,6 +159,62 @@ pub fn create_mount_point(path: &Path, kind: KindName) -> Result<bool, HostError
     Ok(true)
 }
 
+/// Open `path` as a folder, not through a symbolic link, and check that
+/// `uid` owns it. The descriptor is what is checked and what is changed, so
+/// the path cannot be swapped in between.
+fn open_own_folder(path: &Path, uid: u32) -> Result<rustix::fd::OwnedFd, HostError> {
+    use rustix::fs::{Mode, OFlags};
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| match errno {
+        // A link where a folder belongs ends here with `NOFOLLOW`: `ELOOP`,
+        // or `ENOTDIR` as `DIRECTORY` sees it.
+        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => refused(
+            path,
+            "is not a folder, or is a symbolic link; changing its mode would change another path",
+        ),
+        other => io("open", path)(other.into()),
+    })?;
+    let stat = rustix::fs::fstat(&fd).map_err(|e| io("inspect", path)(e.into()))?;
+    if stat.st_uid != uid {
+        return Err(refused(
+            path,
+            format!(
+                "is owned by user {}, not by you (user {uid}); envctl changes only folders you own",
+                stat.st_uid
+            ),
+        ));
+    }
+    Ok(fd)
+}
+
+/// Check that `path` is a folder owned by `uid`, reached without following a
+/// symbolic link. Changes nothing.
+pub fn check_own_folder(path: &Path, uid: u32) -> Result<(), HostError> {
+    open_own_folder(path, uid).map(drop)
+}
+
+/// Add group write (`0o020`) to the folder `path`, and change no other bit.
+/// It must be a folder owned by `uid`, reached without following a symbolic
+/// link. Returns whether the mode changed.
+pub fn add_group_write(path: &Path, uid: u32) -> Result<bool, HostError> {
+    const GROUP_WRITE: u32 = 0o020;
+    let fd = open_own_folder(path, uid)?;
+    let stat = rustix::fs::fstat(&fd).map_err(|e| io("inspect", path)(e.into()))?;
+    let have = u32::from(stat.st_mode) & 0o7777;
+    if have & GROUP_WRITE != 0 {
+        return Ok(false);
+    }
+    let raw = rustix::fs::RawMode::try_from(have | GROUP_WRITE)
+        .map_err(|_| refused(path, "has a mode envctl cannot represent"))?;
+    rustix::fs::fchmod(&fd, rustix::fs::Mode::from_raw_mode(raw))
+        .map_err(|e| io("set the mode of", path)(e.into()))?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,6 +321,89 @@ mod tests {
         std::fs::write(&file, b"").unwrap();
         let e = ensure_dir(&file, 0o755).unwrap_err();
         assert!(matches!(e, HostError::Refused { .. }), "{e}");
+    }
+
+    fn set_mode(p: &Path, m: u32) {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    }
+
+    fn me() -> u32 {
+        rustix::process::getuid().as_raw()
+    }
+
+    #[test]
+    fn group_write_is_added_and_no_other_bit_changes() {
+        let t = tempfile::tempdir().unwrap();
+        for (before, after) in [
+            (0o755, 0o775),
+            (0o700, 0o720),
+            (0o1755, 0o1775),
+            (0o2755, 0o2775),
+            (0o3750, 0o3770),
+            (0o555, 0o575),
+        ] {
+            let d = t.path().join(format!("d{before:o}"));
+            std::fs::create_dir(&d).unwrap();
+            set_mode(&d, before);
+            if mode(&d) != before {
+                // The system drops setgid from a folder of a group the user
+                // is not in: nothing to test with that bit here.
+                assert!(before & 0o2000 != 0, "{before:o} was not set");
+                continue;
+            }
+            assert!(add_group_write(&d, me()).unwrap(), "{before:o}");
+            assert_eq!(mode(&d), after, "{before:o}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_has_group_write_is_left_as_it_is() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("d");
+        std::fs::create_dir(&d).unwrap();
+        set_mode(&d, 0o1775);
+        assert!(!add_group_write(&d, me()).unwrap());
+        assert_eq!(mode(&d), 0o1775);
+    }
+
+    #[test]
+    fn a_link_or_a_file_or_a_missing_path_is_refused_and_nothing_changes() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        set_mode(&real, 0o755);
+        let link = t.path().join("link");
+        symlink(&real, &link).unwrap();
+        let e = add_group_write(&link, me()).unwrap_err();
+        assert!(e.to_string().contains("link"), "{e}");
+        assert_eq!(mode(&real), 0o755, "the link's target is left alone");
+        let file = t.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        set_mode(&file, 0o644);
+        let e = add_group_write(&file, me()).unwrap_err();
+        assert!(matches!(e, HostError::Refused { .. }), "{e}");
+        assert_eq!(mode(&file), 0o644);
+        assert!(add_group_write(&t.path().join("gone"), me()).is_err());
+        assert!(check_own_folder(&link, me()).is_err());
+    }
+
+    #[test]
+    fn a_folder_that_another_user_owns_is_refused_and_nothing_changes() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("d");
+        std::fs::create_dir(&d).unwrap();
+        set_mode(&d, 0o755);
+        for check in [
+            add_group_write(&d, me() + 1).map(drop),
+            check_own_folder(&d, me() + 1),
+        ] {
+            let e = check.unwrap_err();
+            assert!(matches!(e, HostError::Refused { .. }), "{e}");
+            assert!(e.to_string().contains("owned"), "{e}");
+        }
+        assert_eq!(mode(&d), 0o755);
+        check_own_folder(&d, me()).unwrap();
+        assert_eq!(mode(&d), 0o755, "checking changes nothing");
     }
 
     #[test]

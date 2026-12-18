@@ -233,6 +233,9 @@ pub fn machine(file: &str, text: &str) -> Machine {
     std::fs::create_dir_all(&envs).unwrap();
     std::fs::create_dir_all(home.join("code/secrets")).unwrap();
     private(&home.join(".config/envctl"));
+    // `rw` folders get group write from `apply`; tests that are not about
+    // that start with a folder that has it, whatever the umask.
+    std::fs::set_permissions(home.join("code"), std::fs::Permissions::from_mode(0o775)).unwrap();
     std::fs::write(envs.join(file), text).unwrap();
     Machine { _t: t, home }
 }
@@ -421,6 +424,7 @@ pub fn sample() -> Desired {
             path: "/home/a/code/node_modules".into(),
             kind: KindName::Directory,
         }],
+        group_write: vec![],
         ssh: SshEntry {
             alias: "envctl-proj".into(),
             kex: KexName::PqOnly,

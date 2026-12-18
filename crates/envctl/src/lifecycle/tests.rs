@@ -52,6 +52,11 @@ fn engine(base: Script, proxy: St, ws: St, socket: &[bool]) -> Script {
         &["exec", "-u", "root", WS, "test", "-S"],
         Reply::seq(replies),
     )
+    // The volumes are `agent`'s already, unless a test says otherwise.
+    .on(
+        &["exec", "-u", "root", WS, "stat"],
+        Reply::Says("1000\n".into()),
+    )
     .on(INFO, Reply::Says(info_json(true, "5.8.11")))
     .on::<&str>(&[], Reply::Says(String::new()))
 }
@@ -123,6 +128,9 @@ fn up_from_fully_stopped_runs_exactly_these_commands_in_this_order() {
         SOCKET_TEST.to_owned(),
         START_RUNNER.to_owned(),
         SOCKET_TEST.to_owned(),
+        // Then each volume, in the record's mount order: `agent`'s already.
+        format!("podman exec -u root {WS} stat -c %u /work/node_modules"),
+        format!("podman exec -u root {WS} stat -c %u /home/agent/.cache"),
     ]);
     assert_eq!(script.lines(), expected);
     assert!(r.out.contains("Started environment `proj`"), "{}", r.out);
@@ -161,6 +169,91 @@ fn up_rewrites_the_redacted_copy_between_starting_the_proxy_and_the_workspace() 
     assert!(!seen[1].1.contains("hunter2"), "{seen:?}");
     // The hidden note is there too.
     assert!(env_dir(&m).join("notes/1/NOTE.md").exists());
+}
+
+#[test]
+fn up_rewrites_the_workspace_files_before_starting_the_workspace() {
+    let m = applied();
+    let dir = env_dir(&m).join("workspace");
+    std::fs::remove_dir_all(&dir).unwrap();
+    let seen: Rc<RefCell<Vec<bool>>> = Rc::default();
+    let (flag, watched) = (Rc::clone(&seen), dir.clone());
+    let base = Script::new().hook(&["start", WS], move || {
+        let all = ["sshd.conf", "CLAUDE.md", "workspace.json"]
+            .iter()
+            .all(|f| watched.join(f).is_file());
+        flag.borrow_mut().push(all);
+    });
+    let script = engine(base, St::Stopped, St::Stopped, &[false, true]);
+    let r = up(&m, &script);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(*seen.borrow(), [true]);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap(),
+        crate::apply::tests::FULL_DEFAULT_INSTRUCTIONS
+    );
+    assert_eq!(crate::apply::tests::mode(&dir), 0o755);
+    assert_eq!(crate::apply::tests::mode(&dir.join("sshd.conf")), 0o644);
+}
+
+#[test]
+fn up_hands_a_fresh_volume_to_agent_after_the_runner_is_ready() {
+    let m = applied();
+    let base = Script::new().on(
+        &[
+            "exec",
+            "-u",
+            "root",
+            WS,
+            "stat",
+            "-c",
+            "%u",
+            "/home/agent/.cache",
+        ],
+        Reply::Says("0\n".into()),
+    );
+    let script = engine(base, St::Running, St::Running, &[true]);
+    let r = up(&m, &script);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let lines = script.lines();
+    let ready = crate::apply::tests::position(&lines, SOCKET_TEST);
+    let chown = crate::apply::tests::position(
+        &lines,
+        &format!("podman exec -u root {WS} chown agent:agent /home/agent/.cache"),
+    );
+    let chmod = crate::apply::tests::position(
+        &lines,
+        &format!("podman exec -u agent {WS} chmod 2775 /home/agent/.cache"),
+    );
+    assert!(ready < chown && chown + 1 == chmod, "{lines:?}");
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("chown agent:agent /work/node_modules"))
+    );
+    assert!(r.out.contains("/home/agent/.cache"), "{}", r.out);
+}
+
+#[test]
+fn up_reports_a_failing_chown_with_what_was_started_and_what_was_not() {
+    let m = applied();
+    let base = Script::new()
+        .on(
+            &["exec", "-u", "root", WS, "stat"],
+            Reply::Says("0\n".into()),
+        )
+        .on(
+            &["exec", "-u", "root", WS, "chown"],
+            Reply::Fails("chown: Operation not permitted".into()),
+        );
+    let script = engine(base, St::Stopped, St::Stopped, &[false, true]);
+    let r = up(&m, &script);
+    assert_eq!(r.code, 1, "{}", r.out);
+    assert!(r.err.contains("was not fully started"), "{}", r.err);
+    assert!(r.err.contains("hand the volumes to `agent`"), "{}", r.err);
+    assert!(r.err.contains("Operation not permitted"), "{}", r.err);
+    let failed = r.err.find("failed:").expect(&r.err);
+    assert!(r.err[..failed].contains("runner"), "{}", r.err);
 }
 
 #[test]
@@ -318,6 +411,25 @@ fn up_warns_about_a_changed_kex_and_still_starts() {
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(r.err.contains("kex"), "{}", r.err);
     assert_eq!(acted(&script).len(), 3);
+}
+
+#[test]
+fn up_warns_about_a_folder_that_lost_group_write_and_never_changes_a_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let m = applied();
+    let code = m.home.join("code");
+    std::fs::set_permissions(&code, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = engine(Script::new(), St::Stopped, St::Stopped, &[false, true]);
+    let r = up(&m, &script);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.err.contains("warning"), "{}", r.err);
+    assert!(r.err.contains(&code.display().to_string()), "{}", r.err);
+    assert!(r.err.contains("group write"), "{}", r.err);
+    assert!(r.err.contains("/work"), "{}", r.err);
+    assert!(r.err.contains("envctl plan proj"), "{}", r.err);
+    assert_eq!(crate::apply::tests::mode(&code), 0o755);
+    // It still starts what was applied.
+    assert!(acted(&script).contains(&format!("podman start {WS}")));
 }
 
 #[test]

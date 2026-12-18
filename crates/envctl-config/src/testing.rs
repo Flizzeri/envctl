@@ -27,6 +27,8 @@ struct Node {
     kind: NodeKind,
     id: u64,
     unreadable: bool,
+    /// Set by [`FakeFs::mode`]; else the usual mode for the kind.
+    mode: Option<u32>,
 }
 
 enum Piece {
@@ -70,6 +72,7 @@ impl FakeFs {
                 kind,
                 id,
                 unreadable: false,
+                mode: None,
             },
         );
     }
@@ -124,6 +127,16 @@ impl FakeFs {
             .clone();
         self.declare(path.as_ref(), NodeKind::Dir);
         self.nodes.insert(path.as_ref().to_path_buf(), node);
+        self
+    }
+
+    /// Set the permission bits of the declared `path`.
+    pub fn mode(&mut self, path: impl AsRef<Path>, mode: u32) -> &mut Self {
+        let node = self
+            .nodes
+            .get_mut(path.as_ref())
+            .unwrap_or_else(|| panic!("not declared: {:?}", path.as_ref()));
+        node.mode = Some(mode);
         self
     }
 
@@ -226,6 +239,11 @@ fn meta(node: &Node) -> Meta {
             dev: 1,
             ino: node.id,
         },
+        mode: node.mode.unwrap_or(match node.kind {
+            NodeKind::Dir => 0o755,
+            NodeKind::Symlink(_) => 0o777,
+            _ => 0o644,
+        }),
     }
 }
 

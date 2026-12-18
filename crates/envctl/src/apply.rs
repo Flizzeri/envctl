@@ -8,7 +8,7 @@
 
 use crate::cli::ApplyArgs;
 use crate::commands::{self, Kind, WorkspaceInputs};
-use crate::desired::{AccessName, Applied, DMount, Desired, KindName};
+use crate::desired::{AccessName, Applied, DMount, Desired, GroupWrite, KindName};
 use crate::diff::{self, Cost};
 use crate::dirs::Dirs;
 use crate::engine::{ASK_LIMIT, Output, ask_podman};
@@ -95,6 +95,14 @@ fn differences(saved: &Desired, now: &Desired) -> Vec<String> {
     if now.to_create.iter().all(|t| saved.to_create.contains(t)) {
         saved.to_create.clone_from(&now.to_create);
     }
+    // Likewise a folder that has group write by now: less to do.
+    if now
+        .group_write
+        .iter()
+        .all(|g| saved.group_write.contains(g))
+    {
+        saved.group_write.clone_from(&now.group_write);
+    }
     if saved == now {
         return vec![];
     }
@@ -102,6 +110,9 @@ fn differences(saved: &Desired, now: &Desired) -> Vec<String> {
     let to_create = (saved.to_create.clone(), now.to_create.clone());
     saved.to_create.clear();
     now.to_create.clear();
+    let group_write = (saved.group_write.clone(), now.group_write.clone());
+    saved.group_write.clear();
+    now.group_write.clear();
     lines.extend(diff::changes(Some(&saved), &now).iter().map(change_line));
     if to_create.0 != to_create.1 {
         let list = |items: &[crate::desired::ToCreate]| {
@@ -116,6 +127,21 @@ fn differences(saved: &Desired, now: &Desired) -> Vec<String> {
             "mount points to create: planned {}, now {}",
             list(&to_create.0),
             list(&to_create.1)
+        ));
+    }
+    if group_write.0 != group_write.1 {
+        let list = |items: &[GroupWrite]| {
+            let paths: Vec<&str> = items.iter().map(|g| g.path.as_str()).collect();
+            if paths.is_empty() {
+                "none".to_owned()
+            } else {
+                paths.join(", ")
+            }
+        };
+        lines.push(format!(
+            "host folders to make group-writable: planned {}, now {}",
+            list(&group_write.0),
+            list(&group_write.1)
         ));
     }
     if lines.is_empty() {
@@ -248,9 +274,11 @@ enum Flow {
 enum Step {
     RemoveWorkspace,
     Revalidate,
+    GroupWrite,
     CreateMountPoints,
     WritePolicy,
     WriteNotes,
+    WriteWorkspaceFiles,
     PrepareClaude,
     CreateKeys,
     CreateNetworks,
@@ -259,6 +287,7 @@ enum Step {
     ProxyUp,
     RunWorkspace,
     StartRunner,
+    PrepareVolumes,
     ReloadPolicy,
     WriteRecord,
     WriteSshConfig,
@@ -270,9 +299,13 @@ impl Step {
         match self {
             Self::RemoveWorkspace => "stop and remove the workspace and its secrets",
             Self::Revalidate => "check the plan again, with the workspace stopped",
+            Self::GroupWrite => "add group write to the `rw` folders on the host",
             Self::CreateMountPoints => "create the mount points on the host",
             Self::WritePolicy => "write the proxy's allow-list",
             Self::WriteNotes => "write the hidden notes and redacted copies",
+            Self::WriteWorkspaceFiles => {
+                "write sshd's settings, the managed instructions and the list of writable mounts"
+            }
             Self::PrepareClaude => "prepare the projects' `.claude` folders",
             Self::CreateKeys => "create the SSH keys and pin the host key",
             Self::CreateNetworks => "create the networks",
@@ -281,6 +314,7 @@ impl Step {
             Self::ProxyUp => "start the proxy",
             Self::RunWorkspace => "start the workspace",
             Self::StartRunner => "start the runner",
+            Self::PrepareVolumes => "hand the volumes to `agent`",
             Self::ReloadPolicy => "write the allow-list and reload it in the proxy",
             Self::WriteRecord => "record what was applied",
             Self::WriteSshConfig => "write the SSH entries",
@@ -289,7 +323,7 @@ impl Step {
     }
 }
 
-fn steps(flow: Flow, allow_changed: bool, second_check: bool) -> Vec<Step> {
+fn steps(flow: Flow, allow_changed: bool, second_check: bool, group_write: bool) -> Vec<Step> {
     let mut all = Vec::new();
     match flow {
         Flow::Full => {
@@ -297,10 +331,14 @@ fn steps(flow: Flow, allow_changed: bool, second_check: bool) -> Vec<Step> {
             if second_check {
                 all.push(Step::Revalidate);
             }
+            if group_write {
+                all.push(Step::GroupWrite);
+            }
             all.extend([
                 Step::CreateMountPoints,
                 Step::WritePolicy,
                 Step::WriteNotes,
+                Step::WriteWorkspaceFiles,
                 Step::PrepareClaude,
                 Step::CreateKeys,
                 Step::CreateNetworks,
@@ -309,10 +347,14 @@ fn steps(flow: Flow, allow_changed: bool, second_check: bool) -> Vec<Step> {
                 Step::ProxyUp,
                 Step::RunWorkspace,
                 Step::StartRunner,
+                Step::PrepareVolumes,
             ]);
         }
         Flow::TextOnly => {}
         Flow::Live => {
+            if group_write {
+                all.push(Step::GroupWrite);
+            }
             if allow_changed {
                 all.push(Step::ReloadPolicy);
             }
@@ -473,10 +515,22 @@ fn apply(
     store::applied_records(&dirs.state, ctx.uid)
         .map_err(|e| refuse("applied.json", format!("{e}")))?;
 
+    // The folders `apply` will change must still be what `plan` listed: a
+    // folder of the user's, not reached through a link.
+    for g in &computed.desired.group_write {
+        hostwrite::check_own_folder(Path::new(&g.path), ctx.uid)
+            .map_err(|e| refuse(&format!("mount at {}", g.at), e))?;
+    }
+
     confirm(args, ctx, &store, report, out, err)?;
 
     let second_check = inside_a_writable_mount(&computed.desired);
-    let plan = steps(flow, allow_changed, second_check);
+    let plan = steps(
+        flow,
+        allow_changed,
+        second_check,
+        !computed.desired.group_write.is_empty(),
+    );
     let env_text = computed.checked.source.clone();
     let Computed { desired, .. } = computed;
     let mut run = Apply {
@@ -605,6 +659,7 @@ impl Apply<'_, '_> {
         match step {
             Step::RemoveWorkspace => self.remove_workspace(),
             Step::Revalidate => self.revalidate(),
+            Step::GroupWrite => self.group_write(),
             Step::CreateMountPoints => self.create_mount_points(),
             Step::WritePolicy => {
                 let path = statefiles::write_policy(&self.env_dir(), &self.current.proxy.allow)?;
@@ -618,6 +673,14 @@ impl Apply<'_, '_> {
                     self.sources.hidden.len(),
                     self.sources.redacted.len()
                 ))
+            }
+            Step::WriteWorkspaceFiles => {
+                let dir = statefiles::write_workspace_files(&self.env_dir(), &self.current)?;
+                Ok(dir.display().to_string())
+            }
+            Step::PrepareVolumes => {
+                let handed = exec::prepare_volumes(self.ctx, self.env(), &self.current)?;
+                Ok(format!("{} handed over", handed.len()))
             }
             Step::PrepareClaude => {
                 self.claude =
@@ -758,6 +821,18 @@ impl Apply<'_, '_> {
         Ok(String::new())
     }
 
+    /// The `rw` folders the plan lists get group write, so that `claude` can
+    /// create files at their top. No other bit changes.
+    fn group_write(&mut self) -> Result<String, StepError> {
+        let mut changed = 0;
+        for g in &self.current.group_write {
+            if hostwrite::add_group_write(Path::new(&g.path), self.ctx.uid)? {
+                changed += 1;
+            }
+        }
+        Ok(format!("{changed} changed"))
+    }
+
     /// 3. The mount points the plan lists, and nothing else on the host.
     fn create_mount_points(&mut self) -> Result<String, StepError> {
         let mut made = 0;
@@ -884,6 +959,7 @@ impl Apply<'_, '_> {
             hidden: self.sources.hidden.clone(),
             redacted: self.sources.redacted.clone(),
             project_claude: self.claude.clone(),
+            workspace_dir: Some(self.env_dir().join("workspace")),
         };
         let command = commands::workspace_run(self.env(), &self.current, &inputs)?;
         self.podman(&command, RUN_LIMIT)?;

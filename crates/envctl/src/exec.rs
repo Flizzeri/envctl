@@ -3,6 +3,7 @@
 //! report of a run that stopped half way.
 
 use crate::commands;
+use crate::desired::{DMount, Desired};
 use crate::engine::{ASK_LIMIT, Output, RunError};
 use crate::hostwrite::HostError;
 use crate::names;
@@ -133,6 +134,40 @@ pub fn start_runner(ctx: &Context<'_>, env: &str) -> Result<(), StepError> {
         }
         clock.sleep(POLL);
     }
+}
+
+/// Hand each volume mount to `agent`, once: while its root is still owned by
+/// root. Returns the `at` of each volume handed over. See "Getting the mounts
+/// ready" in `docs/workspace.md`.
+pub fn prepare_volumes(
+    ctx: &Context<'_>,
+    env: &str,
+    desired: &Desired,
+) -> Result<Vec<String>, StepError> {
+    let mut handed = Vec::new();
+    for mount in &desired.workspace.mounts {
+        let DMount::Volume { at } = mount else {
+            continue;
+        };
+        let ask = commands::volume_owner(env, at);
+        let said = podman(ctx, &ask, RUN_LIMIT)?;
+        let said = String::from_utf8_lossy(&said.stdout);
+        let owner: u32 = said.trim().parse().map_err(|_| StepError {
+            command: Some(format!("podman {}", shown(&ask))),
+            reason: format!(
+                "it printed `{}`, not a user id; refused, because envctl does not guess who owns `{at}`",
+                said.trim()
+            ),
+        })?;
+        // Anything but root's was handed over before, or is not envctl's to touch.
+        if owner != 0 {
+            continue;
+        }
+        podman(ctx, &commands::volume_chown(env, at), RUN_LIMIT)?;
+        podman(ctx, &commands::volume_chmod(env, at), RUN_LIMIT)?;
+        handed.push(at.clone());
+    }
+    Ok(handed)
 }
 
 /// What a run did, what failed and what was left.

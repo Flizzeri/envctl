@@ -139,13 +139,18 @@ pub(crate) fn engine(existing: &[(&str, &str)], extra: &[(&[&str], Reply)]) -> S
     for kind in ["network", "volume", "secret", "container"] {
         s = s.on(&[kind, "exists"], Reply::Fails(String::new()));
     }
-    s.on(INFO, Reply::Says(info_json(true, "5.8.11")))
-        .on(&["image", "exists"], Reply::Says(String::new()))
-        .on(
-            &["logs"],
-            Reply::seq(vec![Reply::Says(String::new()), Reply::Says(RELOAD.into())]),
-        )
-        .on::<&str>(&[], Reply::Says(String::new()))
+    // A volume that is `agent`'s already: nothing to hand over.
+    s.on(
+        &["exec", "-u", "root", WS.1, "stat"],
+        Reply::Says("1000\n".into()),
+    )
+    .on(INFO, Reply::Says(info_json(true, "5.8.11")))
+    .on(&["image", "exists"], Reply::Says(String::new()))
+    .on(
+        &["logs"],
+        Reply::seq(vec![Reply::Says(String::new()), Reply::Says(RELOAD.into())]),
+    )
+    .on::<&str>(&[], Reply::Says(String::new()))
 }
 
 pub(crate) const PROXY: (&str, &str) = ("container", "envctl-proj-proxy");
@@ -246,6 +251,7 @@ fn workspace_line(m: &Machine, desired: &Desired, volumes: &[(&str, u32)]) -> St
         hidden: [("/work/secrets".to_owned(), d.join("notes/1"))].into(),
         redacted: [("/work/.env".to_owned(), d.join("redacted/2"))].into(),
         project_claude: [("/work".to_owned(), ProjectClaude::Empty(d.join("empty")))].into(),
+        workspace_dir: Some(d.join("workspace")),
     };
     let args = commands::workspace_run("proj", desired, &inputs).unwrap();
     format!("podman {}", args.join(" "))
@@ -260,7 +266,8 @@ fn a_first_apply_runs_exactly_these_commands_in_this_order() {
     let m = fixture();
     plan(&m);
     let desired = saved_plan(&m);
-    let script = engine(&[], &[]);
+    // Both volumes are new, so root's.
+    let script = engine(&[], &[(&["exec", "-u", "root", WS.1, "stat"], root_owns())]);
     let r = apply(&m, &script);
     assert_eq!(r.code, 0, "{}", r.err);
     assert_eq!(r.err, "");
@@ -306,8 +313,425 @@ fn a_first_apply_runs_exactly_these_commands_in_this_order() {
         ),
         "podman exec -d -u root envctl-proj-ws /usr/local/sbin/envctl-runner".into(),
         "podman exec -u root envctl-proj-ws test -S /run/envctl/runner.sock".into(),
+        // The volumes, once the runner is ready, in mount order.
+        "podman exec -u root envctl-proj-ws stat -c %u /work/node_modules".into(),
+        "podman exec -u root envctl-proj-ws chown agent:agent /work/node_modules".into(),
+        "podman exec -u agent envctl-proj-ws chmod 2775 /work/node_modules".into(),
+        "podman exec -u root envctl-proj-ws stat -c %u /home/agent/.cache".into(),
+        "podman exec -u root envctl-proj-ws chown agent:agent /home/agent/.cache".into(),
+        "podman exec -u agent envctl-proj-ws chmod 2775 /home/agent/.cache".into(),
     ];
     assert_eq!(script.lines(), expected);
+}
+
+fn root_owns() -> Reply {
+    Reply::Says("0\n".into())
+}
+
+/// The commands that ran inside the workspace to look at or hand over a
+/// volume.
+fn volume_commands(script: &Script) -> Vec<String> {
+    script
+        .lines()
+        .into_iter()
+        .filter(|l| {
+            ["stat ", "chown ", "chmod "]
+                .iter()
+                .any(|w| l.contains(&format!("envctl-proj-ws {w}")))
+        })
+        .collect()
+}
+
+#[test]
+fn a_volume_that_agent_owns_already_is_only_asked_about() {
+    let m = fixture();
+    plan(&m);
+    let script = engine(&[], &[]);
+    let r = apply(&m, &script);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(
+        volume_commands(&script),
+        [
+            "podman exec -u root envctl-proj-ws stat -c %u /work/node_modules",
+            "podman exec -u root envctl-proj-ws stat -c %u /home/agent/.cache",
+        ]
+    );
+}
+
+#[test]
+fn a_volume_owned_by_any_other_user_is_left_alone() {
+    for owner in ["1001", "65534", "1"] {
+        let m = fixture();
+        plan(&m);
+        let script = engine(
+            &[],
+            &[(
+                &["exec", "-u", "root", WS.1, "stat"],
+                Reply::Says(format!("{owner}\n")),
+            )],
+        );
+        let r = apply(&m, &script);
+        assert_eq!(r.code, 0, "{owner}: {}", r.err);
+        assert_eq!(volume_commands(&script).len(), 2, "{owner}");
+    }
+}
+
+#[test]
+fn only_a_fresh_volume_is_handed_over() {
+    let m = fixture();
+    plan(&m);
+    let script = engine(
+        &[],
+        &[(
+            &[
+                "exec",
+                "-u",
+                "root",
+                WS.1,
+                "stat",
+                "-c",
+                "%u",
+                "/home/agent/.cache",
+            ],
+            root_owns(),
+        )],
+    );
+    let r = apply(&m, &script);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(
+        volume_commands(&script),
+        [
+            "podman exec -u root envctl-proj-ws stat -c %u /work/node_modules",
+            "podman exec -u root envctl-proj-ws stat -c %u /home/agent/.cache",
+            "podman exec -u root envctl-proj-ws chown agent:agent /home/agent/.cache",
+            "podman exec -u agent envctl-proj-ws chmod 2775 /home/agent/.cache",
+        ]
+    );
+}
+
+#[test]
+fn the_claude_volume_is_never_prepared() {
+    let m = fixture();
+    plan(&m);
+    let script = engine(&[], &[(&["exec", "-u", "root", WS.1, "stat"], root_owns())]);
+    assert_eq!(apply(&m, &script).code, 0);
+    assert!(
+        !volume_commands(&script)
+            .iter()
+            .any(|l| l.contains("/home/claude")),
+        "{:?}",
+        script.lines()
+    );
+}
+
+#[test]
+fn a_failing_chown_is_a_step_failure_with_what_was_done_and_not() {
+    let m = fixture();
+    plan(&m);
+    let script = engine(
+        &[],
+        &[
+            (
+                &["exec", "-u", "root", WS.1, "chown"],
+                Reply::Fails("chown: Operation not permitted".into()),
+            ),
+            (&["exec", "-u", "root", WS.1, "stat"], root_owns()),
+        ],
+    );
+    let r = apply(&m, &script);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("was not fully applied"), "{}", r.err);
+    assert!(r.err.contains("hand the volumes to `agent`"), "{}", r.err);
+    assert!(
+        r.err
+            .contains("podman exec -u root envctl-proj-ws chown agent:agent /work/node_modules"),
+        "{}",
+        r.err
+    );
+    assert!(r.err.contains("Operation not permitted"), "{}", r.err);
+    // The runner was started: it is done. The record is not.
+    let (done, rest) = r.err.split_once("failed:").unwrap();
+    assert!(done.contains("start the runner"), "{}", r.err);
+    assert!(rest.contains("record what was applied"), "{}", r.err);
+    assert!(!env_dir(&m).join("applied.json").exists());
+    assert!(env_dir(&m).join("plan.json").exists());
+    // It stopped at the first volume: no `chmod`, and no second volume.
+    assert!(!script.lines().iter().any(|l| l.contains(" chmod ")));
+    assert!(
+        !script
+            .lines()
+            .iter()
+            .any(|l| l.contains("stat -c %u /home/agent/.cache"))
+    );
+}
+
+#[test]
+fn a_failing_chmod_and_a_failing_stat_are_reported_too() {
+    for (verb, extra) in [
+        ("chmod", &["exec", "-u", "agent", WS.1, "chmod"][..]),
+        ("stat", &["exec", "-u", "root", WS.1, "stat"][..]),
+    ] {
+        let m = fixture();
+        plan(&m);
+        let mut replies = vec![(extra, Reply::Fails("boom".into()))];
+        if verb == "chmod" {
+            replies.push((&["exec", "-u", "root", WS.1, "stat"], root_owns()));
+        }
+        let script = engine(&[], &replies);
+        let r = apply(&m, &script);
+        assert_eq!(r.code, 1, "{verb}");
+        assert!(r.err.contains(verb), "{verb}: {}", r.err);
+        assert!(r.err.contains("boom"), "{verb}: {}", r.err);
+        assert!(!env_dir(&m).join("applied.json").exists(), "{verb}");
+    }
+}
+
+#[test]
+fn an_owner_that_is_not_a_user_id_is_refused_not_guessed() {
+    let m = fixture();
+    plan(&m);
+    let script = engine(
+        &[],
+        &[(
+            &["exec", "-u", "root", WS.1, "stat"],
+            Reply::Says("root\n".into()),
+        )],
+    );
+    let r = apply(&m, &script);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("`root`"), "{}", r.err);
+    assert!(r.err.contains("user id"), "{}", r.err);
+    assert!(!script.lines().iter().any(|l| l.contains(" chown ")));
+}
+
+/// What the managed instructions say for `full_default`.
+pub(crate) const FULL_DEFAULT_INSTRUCTIONS: &str = "# The limits of this environment
+
+You are working in a sandbox. Its limits are on purpose and cannot be changed from inside.
+
+## Folders and files
+
+- `/work` is a folder and is writable.
+- `/work/node_modules` is a volume and is writable. What you put there stays between sessions.
+- `/home/agent/.cache` is a volume and is writable. What you put there stays between sessions.
+- `/work/app.conf` is a file and is read-only.
+
+## Hidden paths
+
+- `/work/secrets` is hidden on purpose. It holds only a note, not the real contents.
+
+## Redacted files
+
+- `/work/.env` is redacted: every value is replaced by `REDACTED`, and only the values of `PORT` are shown.
+
+## The network
+
+The network reaches only the allowed hosts, through the proxy. Direct connections and DNS lookups are blocked on purpose.
+
+The allowed hosts, as rules:
+
+- `registry.npmjs.org`
+
+## Git
+
+Git works through Bash. The app's own git features are off on purpose.
+
+## When something is missing
+
+These limits cannot be changed from inside. When something is missing, such as a file, a secret, a host or a tool, do not search for a way around it: stop and ask the user.
+";
+
+#[test]
+fn a_first_apply_writes_the_workspace_files_before_the_workspace_is_made() {
+    let m = fixture();
+    plan(&m);
+    let dir = env_dir(&m).join("workspace");
+    let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+    let (flag, watched) = (seen.clone(), dir.clone());
+    let script = engine(&[], &[]).hook(&["run", "-d", "--name", WS.1], move || {
+        let all = ["sshd.conf", "CLAUDE.md", "workspace.json"]
+            .iter()
+            .all(|f| watched.join(f).is_file());
+        flag.set(all);
+    });
+    let r = apply(&m, &script);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(
+        seen.get(),
+        "the files were not there when the workspace was made"
+    );
+    assert_eq!(mode(&dir), 0o755);
+    for f in ["sshd.conf", "CLAUDE.md", "workspace.json"] {
+        assert_eq!(mode(&dir.join(f)), 0o644, "{f}");
+    }
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+    assert_eq!(read("CLAUDE.md"), FULL_DEFAULT_INSTRUCTIONS);
+    assert_eq!(
+        read("workspace.json"),
+        r#"{"schema":1,"writable":["/work","/work/node_modules","/home/agent/.cache"]}"#
+    );
+    let sshd = read("sshd.conf");
+    assert!(sshd.contains("AllowUsers claude\n"), "{sshd}");
+    assert!(
+        sshd.contains("KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512\n"),
+        "{sshd}"
+    );
+    // Nothing from the host in the instructions.
+    let home = m.home.display().to_string();
+    assert!(!read("CLAUDE.md").contains(&home));
+    assert!(!read("CLAUDE.md").contains(".local/state"));
+    assert!(r.out.contains("write sshd's settings"), "{}", r.out);
+}
+
+// ---- group write on the rw folders ----
+
+fn set_mode(p: &Path, m: u32) {
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+}
+
+/// Only the `rw` folder and a volume: the folder holds no other mount, so no
+/// second check runs after the workspace is stopped.
+const PLAIN: &str = r#"
+envctl = 1
+name = "proj"
+mounts = [
+  { host = "~/code", at = "/work", mode = "rw" },
+  { at = "/home/agent/.cache", mode = "volume" },
+]
+[network]
+allow = ["registry.npmjs.org"]
+"#;
+
+#[test]
+fn apply_adds_group_write_to_a_rw_folder_and_changes_no_other_bit() {
+    let m = fixture();
+    let code = m.home.join("code");
+    // Sticky, and no group write: only 0o020 may be added.
+    set_mode(&code, 0o1755);
+    plan(&m);
+    let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (cell, watched) = (seen.clone(), code.clone());
+    let script = engine(&[], &[]).hook(&["run", "-d", "--name", WS.1], move || {
+        cell.set(mode(&watched));
+    });
+    let r = apply(&m, &script);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(mode(&code), 0o1775);
+    assert_eq!(seen.get(), 0o1775, "before the workspace is created");
+    assert!(r.out.contains("group write"), "{}", r.out);
+    // What was applied: `plan` has nothing more to say about it.
+    let r = plan(&m);
+    assert!(!r.out.contains("group-writable"), "{}", r.out);
+}
+
+#[test]
+fn a_folder_that_already_has_group_write_is_not_touched_and_not_listed() {
+    let m = fixture();
+    let code = m.home.join("code");
+    set_mode(&code, 0o1770);
+    let r = plan(&m);
+    assert!(!r.out.contains("group-writable"), "{}", r.out);
+    assert_eq!(apply(&m, &engine(&[], &[])).code, 0);
+    assert_eq!(mode(&code), 0o1770);
+}
+
+#[test]
+fn a_folder_that_gained_group_write_since_plan_is_not_a_difference() {
+    let m = fixture();
+    let code = m.home.join("code");
+    set_mode(&code, 0o755);
+    plan(&m);
+    set_mode(&code, 0o775);
+    let r = apply(&m, &engine(&[], &[]));
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(mode(&code), 0o775);
+}
+
+#[test]
+fn a_folder_that_lost_group_write_since_plan_is_a_difference_and_nothing_is_changed() {
+    let m = fixture();
+    let code = m.home.join("code");
+    plan(&m);
+    set_mode(&code, 0o755);
+    let script = engine(&[], &[]);
+    let r = apply(&m, &script);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("saved plan is not what"), "{}", r.err);
+    assert!(r.err.contains(&code.display().to_string()), "{}", r.err);
+    assert!(r.err.contains("envctl plan proj"), "{}", r.err);
+    assert_eq!(mode(&code), 0o755, "what was not approved is not done");
+    assert_untouched(&m, &script);
+}
+
+/// Swap the `rw` folder for `swap` once the checks have run: the first
+/// question about the engine's resources comes after them.
+fn swapped_after_the_checks(m: &Machine, swap: impl Fn(&Path) + 'static) -> Script {
+    let code = m.home.join("code");
+    let done = std::cell::Cell::new(false);
+    engine(&[], &[]).hook(&["network", "exists"], move || {
+        if !done.replace(true) {
+            swap(&code);
+        }
+    })
+}
+
+#[test]
+fn a_symbolic_link_at_the_resolved_path_is_refused_before_anything_is_touched() {
+    let m = fixture_with(PLAIN);
+    let code = m.home.join("code");
+    set_mode(&code, 0o755);
+    plan(&m);
+    let elsewhere = m.home.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    set_mode(&elsewhere, 0o755);
+    let target = elsewhere.clone();
+    let script = swapped_after_the_checks(&m, move |code| {
+        std::fs::rename(code, code.with_file_name("moved")).unwrap();
+        std::os::unix::fs::symlink(&target, code).unwrap();
+    });
+    let r = apply(&m, &script);
+    assert_eq!(r.code, 1, "{}", r.out);
+    assert!(r.err.contains("link"), "{}", r.err);
+    assert!(r.err.contains(&code.display().to_string()), "{}", r.err);
+    assert_eq!(mode(&elsewhere), 0o755, "the link's target is left alone");
+    assert_eq!(mode(&m.home.join("moved")), 0o755);
+    assert_eq!(mutating(&script), Vec::<String>::new());
+    assert!(env_dir(&m).join("plan.json").exists());
+    assert!(!env_dir(&m).join("applied.json").exists());
+}
+
+#[test]
+fn a_path_that_is_no_longer_a_folder_is_refused_before_anything_is_touched() {
+    let m = fixture_with(PLAIN);
+    let code = m.home.join("code");
+    set_mode(&code, 0o755);
+    plan(&m);
+    let script = swapped_after_the_checks(&m, |code| {
+        std::fs::remove_dir_all(code).unwrap();
+        std::fs::write(code, "now a file").unwrap();
+        set_mode(code, 0o644);
+    });
+    let r = apply(&m, &script);
+    assert_eq!(r.code, 1, "{}", r.out);
+    assert!(r.err.contains("not a folder"), "{}", r.err);
+    assert_eq!(mode(&code), 0o644);
+    assert_eq!(mutating(&script), Vec::<String>::new());
+}
+
+#[test]
+fn a_folder_that_lost_group_write_after_apply_is_a_live_change_apply_makes_alone() {
+    let m = applied();
+    let code = m.home.join("code");
+    set_mode(&code, 0o755);
+    plan(&m);
+    let script = engine(ALL, &[]);
+    let r = apply(&m, &script);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(mode(&code), 0o775);
+    // A live change: no container is stopped, made or started.
+    assert_eq!(mutating(&script), Vec::<String>::new());
+    assert!(!env_dir(&m).join("plan.json").exists());
+    assert!(r.out.contains("group write"), "{}", r.out);
 }
 
 #[test]
@@ -889,7 +1313,7 @@ fn a_live_change_with_the_proxy_stopped_writes_the_file_and_waits_for_the_next_u
 }
 
 #[test]
-fn a_live_change_of_the_ssh_entry_rewrites_ssh_config_and_touches_no_container() {
+fn a_kex_change_recreates_the_workspace_with_the_new_sshd_settings_and_ssh_entry() {
     let m = applied();
     set_env(
         &m,
@@ -899,11 +1323,22 @@ fn a_live_change_of_the_ssh_entry_rewrites_ssh_config_and_touches_no_container()
             "[ssh]\nkex = \"pq-preferred\"",
         ),
     );
-    plan(&m);
+    let r = plan(&m);
+    assert!(r.out.contains("restart"), "{}", r.out);
     let script = engine(ALL, &[]);
     let r = apply(&m, &script);
     assert_eq!(r.code, 0, "{}", r.err);
-    assert_eq!(script.lines(), live_lines(&[]));
+    let lines = script.lines();
+    let stop = position(&lines, "podman stop -t 10 envctl-proj-ws");
+    let rm = position(&lines, "podman rm envctl-proj-ws");
+    let run = lines
+        .iter()
+        .position(|l| l.starts_with("podman run -d --name envctl-proj-ws"))
+        .expect("the workspace was made again");
+    assert!(stop < rm && rm < run, "{lines:?}");
+    let wide = "KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256,curve25519-sha256@libssh.org\n";
+    let sshd = std::fs::read_to_string(env_dir(&m).join("workspace/sshd.conf")).unwrap();
+    assert!(sshd.contains(wide), "{sshd}");
     let text = std::fs::read_to_string(state_dir(&m).join("ssh_config")).unwrap();
     assert!(text.contains("curve25519-sha256@libssh.org"), "{text}");
     assert_eq!(record(&m).ssh.kex, KexName::PqPreferred);
