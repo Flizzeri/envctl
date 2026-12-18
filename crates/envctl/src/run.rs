@@ -1,0 +1,387 @@
+//! Running a parsed command line against injected inputs and writers, so
+//! tests do not spawn the binary.
+
+use crate::cli::{Cli, Command, ValidateArgs};
+use crate::dirs::{Dirs, EnvVars, check_folder};
+use crate::engine::{EngineError, Runner, engine_socket};
+use crate::envfile::{EnvFile, Target};
+use crate::inject::{Clock, LineSource};
+use crate::machine::{Machine, machine};
+use crate::report::{ErrorItem, Report};
+use envctl_config::{Engine, Environment, HostFs, Inputs, Platform, Validated};
+use std::io::{self, Write};
+
+/// Everything a command reads from the machine, passed in.
+pub struct Context<'a> {
+    pub vars: EnvVars,
+    /// The current user's id, for the owner check on envctl's folders.
+    pub uid: u32,
+    pub platform: Platform,
+    /// The full path of `podman`, found on `PATH` by `main`; `None` when
+    /// there is none. The SSH entry needs it.
+    pub podman: Option<std::path::PathBuf>,
+    pub runner: &'a dyn Runner,
+    pub fs: &'a dyn HostFs,
+    /// Whether input and output are a terminal, where `apply` may ask.
+    pub is_terminal: bool,
+    /// Where the answer to a question is read from.
+    pub input: &'a dyn LineSource,
+    pub clock: &'a dyn Clock,
+}
+
+/// The platform rules for an operating system name (`std::env::consts::OS`),
+/// or the refusal.
+pub fn platform_for_os(os: &str) -> std::result::Result<Platform, String> {
+    match os {
+        "linux" => Ok(Platform::Linux),
+        "macos" => Ok(Platform::MacOs),
+        other => Err(format!(
+            "this platform (`{other}`) is not supported; refused, because envctl runs on Linux and macOS only"
+        )),
+    }
+}
+
+/// Run the command. Returns the exit code: 0 for success, 1 for refused or
+/// failed. (2, a usage error, is clap's, before this is reached.)
+pub fn run(cli: &Cli, ctx: &Context<'_>, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let written = match &cli.command {
+        Command::Validate(args) => validate(args, ctx, out, err),
+        Command::Plan(args) => crate::plan::run(args, ctx, out, err),
+        Command::Apply(args) => crate::apply::run(args, ctx, out, err),
+        Command::Up(args) => crate::lifecycle::up(args, ctx, out, err),
+        Command::Down(args) => crate::lifecycle::down(args, ctx, out, err),
+        Command::Status(args) => crate::status::run(args, ctx, out, err),
+    };
+    // If the output itself cannot be written (a closed pipe), there is
+    // nothing more to say, and the command did not succeed.
+    written.unwrap_or(1)
+}
+
+/// `envctl validate`: the exit code, or the failure to write the output.
+fn validate(
+    args: &ValidateArgs,
+    ctx: &Context<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> io::Result<u8> {
+    let (report, name) = match check(&args.target, ctx) {
+        Ok(c) => (
+            Report::accepted(&c.validated),
+            Some(c.env.name.as_str().to_owned()),
+        ),
+        Err(errors) => (Report::refused(errors), None),
+    };
+    if args.json {
+        report.write_json(out)?;
+    } else {
+        report.write_text(name.as_deref(), out, err)?;
+    }
+    Ok(u8::from(!report.ok))
+}
+
+/// What both stages found, with where envctl's folders are.
+pub(crate) struct Checked {
+    pub env: Environment,
+    pub validated: Validated,
+    pub dirs: Dirs,
+    /// On macOS with Podman: the machine, or why it could not be read.
+    /// `None` everywhere else.
+    pub machine: Option<Result<Machine, EngineError>>,
+    /// The exact text of the environment file these were worked out from.
+    pub source: String,
+}
+
+/// Both stages, on this machine, for what the user typed: a name or a
+/// path. The errors are everything refused.
+fn check(target: &str, ctx: &Context<'_>) -> std::result::Result<Checked, Vec<ErrorItem>> {
+    let target =
+        Target::classify(target).map_err(|e| vec![ErrorItem::refused("environment", &e)])?;
+    check_target(&target, ctx)
+}
+
+/// Both stages for a resolved target.
+pub(crate) fn check_target(
+    target: &Target,
+    ctx: &Context<'_>,
+) -> std::result::Result<Checked, Vec<ErrorItem>> {
+    let one = |path: &str, e: &dyn std::fmt::Display| vec![ErrorItem::refused(path, e)];
+
+    let dirs = Dirs::resolve(&ctx.vars).map_err(|e| one("HOME", &e))?;
+    // Before reading anything: someone who can write to these folders can
+    // rewrite an environment's limits.
+    check_folder(&dirs.config, "configuration folder", ctx.uid)
+        .map_err(|e| one("config_dir", &e))?;
+    check_folder(&dirs.state, "state folder", ctx.uid).map_err(|e| one("state_dir", &e))?;
+
+    let file = EnvFile::load(target, &dirs.config, ctx.uid).map_err(|e| one("environment", &e))?;
+    let env = envctl_config::parse(&file.text).map_err(|errors| {
+        errors
+            .errors()
+            .iter()
+            .map(ErrorItem::from)
+            .collect::<Vec<_>>()
+    })?;
+    file.check_name(&env.name).map_err(|e| one("name", &e))?;
+
+    let mut inputs = Inputs::new(
+        ctx.platform,
+        &dirs.config,
+        &dirs.state,
+        &dirs.control_socket,
+        &file.path,
+    )
+    .with_home(&dirs.home);
+    if let Some(runtime) = &dirs.runtime_dir {
+        inputs = inputs.with_xdg_runtime_dir(runtime);
+    }
+    // On macOS the engine's socket is the machine's. When the machine cannot
+    // be read, the answer is what it was: the connection's, if it has one.
+    let machine = (ctx.platform == Platform::MacOs && env.engine == Engine::Podman)
+        .then(|| machine(ctx.runner, ctx.fs));
+    let socket = match &machine {
+        Some(Ok(m)) => Some(m.socket.clone()),
+        _ => engine_socket(env.engine, ctx.runner),
+    };
+    if let Some(socket) = socket {
+        inputs = inputs.with_engine_socket(socket);
+    }
+    let validated = envctl_config::validate(&env, &inputs, ctx.fs).map_err(|errors| {
+        errors
+            .errors()
+            .iter()
+            .map(ErrorItem::from)
+            .collect::<Vec<_>>()
+    })?;
+    Ok(Checked {
+        env,
+        validated,
+        dirs,
+        machine,
+        source: file.text,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inject::{StdinLines, SystemClock};
+    use crate::testutil::{FakeRunner, GOOD, NO_ENGINE, go, machine};
+    use clap::Parser;
+    use envctl_config::StdFs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_valid_file_exits_zero_and_prints_the_summary() {
+        let m = machine("proj.toml", GOOD);
+        let r = go(&m, &NO_ENGINE, &["validate", "proj"]);
+        assert_eq!(r.code, 0, "stderr: {}", r.err);
+        assert_eq!(r.err, "");
+        let code = m.home.join("code");
+        assert!(r.out.contains("proj"), "{}", r.out);
+        assert!(r.out.contains("~/code"), "path as written: {}", r.out);
+        assert!(
+            r.out.contains(&code.display().to_string()),
+            "resolved path: {}",
+            r.out
+        );
+        assert!(r.out.contains("rw"), "{}", r.out);
+        assert!(r.out.contains("/work"), "{}", r.out);
+    }
+
+    #[test]
+    fn warnings_are_printed_on_stdout_and_the_exit_is_still_zero() {
+        let m = machine("proj.toml", GOOD);
+        let r = go(&m, &NO_ENGINE, &["validate", "proj"]);
+        assert_eq!(r.code, 0);
+        // No engine socket: validation warns it could not check it.
+        assert!(r.out.contains("warning"), "{}", r.out);
+        assert!(r.out.contains("inputs.engine_socket"), "{}", r.out);
+    }
+
+    #[test]
+    fn a_unix_default_connection_removes_the_socket_warning() {
+        let m = machine("proj.toml", GOOD);
+        let sock = m.home.join("podman.sock");
+        std::fs::write(&sock, b"").unwrap();
+        let json = format!(
+            r#"[{{"Name":"l","URI":"unix://{}","Default":true}}]"#,
+            sock.display()
+        );
+        let runner = FakeRunner(Some(Box::leak(json.into_boxed_str())));
+        let r = go(&m, &runner, &["validate", "proj"]);
+        assert!(!r.out.contains("inputs.engine_socket"), "{}", r.out);
+    }
+
+    #[test]
+    fn a_parse_error_exits_one_with_its_location() {
+        let m = machine("proj.toml", "envctl = 1\nname = \"proj\"\nbogus = 1\n");
+        let r = go(&m, &NO_ENGINE, &["validate", "proj"]);
+        assert_eq!(r.code, 1);
+        assert_eq!(r.out, "");
+        assert!(r.err.contains("line 3"), "{}", r.err);
+        assert!(r.err.contains("column"), "{}", r.err);
+        assert!(r.err.contains("bogus"), "{}", r.err);
+    }
+
+    #[test]
+    fn a_validation_error_exits_one() {
+        let m = machine(
+            "proj.toml",
+            "envctl = 1\nname = \"proj\"\nmounts = [{ host = \"~\", at = \"/h\", mode = \"rw\" }]\n",
+        );
+        let r = go(&m, &NO_ENGINE, &["validate", "proj"]);
+        assert_eq!(r.code, 1, "{}", r.out);
+        assert!(r.err.contains("mounts[0].host"), "{}", r.err);
+    }
+
+    #[test]
+    fn json_output_has_the_documented_fields() {
+        let m = machine("proj.toml", GOOD);
+        let r = go(&m, &NO_ENGINE, &["validate", "proj", "--json"]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(r.err, "");
+        let v: serde_json::Value = serde_json::from_str(&r.out).unwrap();
+        assert_eq!(v["schema"], 1);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["errors"], serde_json::json!([]));
+        assert!(v["warnings"][0]["path"].is_string());
+        assert!(v["warnings"][0]["message"].is_string());
+        let mounts = v["mounts"].as_array().unwrap();
+        assert_eq!(mounts.len(), 3);
+        let code = m.home.join("code").display().to_string();
+        assert_eq!(mounts[0]["mode"], "rw");
+        assert_eq!(mounts[0]["at"], "/work");
+        assert_eq!(mounts[0]["host"], "~/code");
+        assert_eq!(mounts[0]["resolved"], code);
+        assert_eq!(mounts[0]["kind"], "directory");
+        assert_eq!(mounts[0]["credentials"], serde_json::json!([]));
+        assert!(mounts[0]["to_create"].is_array());
+        assert_eq!(mounts[1]["mode"], "hidden");
+        assert_eq!(mounts[1]["resolved"], format!("{code}/secrets"));
+        assert_eq!(mounts[1]["enclosing"], 0);
+        assert_eq!(mounts[2]["mode"], "volume");
+        assert!(mounts[2]["to_create"].is_array());
+    }
+
+    #[test]
+    fn json_errors_carry_path_line_column_and_message() {
+        let m = machine("proj.toml", "envctl = 1\nname = \"proj\"\nbogus = 1\n");
+        let r = go(&m, &NO_ENGINE, &["validate", "proj", "--json"]);
+        assert_eq!(r.code, 1);
+        assert_eq!(r.err, "");
+        let v: serde_json::Value = serde_json::from_str(&r.out).unwrap();
+        assert_eq!(v["schema"], 1);
+        assert_eq!(v["ok"], false);
+        let e = &v["errors"][0];
+        assert_eq!(e["line"], 3);
+        assert!(e["column"].is_number());
+        assert!(e["path"].is_string());
+        assert!(e["message"].as_str().unwrap().contains("bogus"));
+        assert_eq!(v["mounts"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn json_errors_without_a_position_leave_line_and_column_out() {
+        let m = machine(
+            "proj.toml",
+            "envctl = 1\nname = \"proj\"\nmounts = [{ host = \"~\", at = \"/h\", mode = \"rw\" }]\n",
+        );
+        let r = go(&m, &NO_ENGINE, &["validate", "proj", "--json"]);
+        assert_eq!(r.code, 1);
+        let v: serde_json::Value = serde_json::from_str(&r.out).unwrap();
+        let e = v["errors"][0].as_object().unwrap();
+        assert_eq!(e["path"], "mounts[0].host");
+        assert!(!e.contains_key("line") && !e.contains_key("column"));
+    }
+
+    #[test]
+    fn a_name_mismatch_is_refused_by_name_and_allowed_by_path() {
+        let m = machine("proj.toml", "envctl = 1\nname = \"other\"\n");
+        let r = go(&m, &NO_ENGINE, &["validate", "proj"]);
+        assert_eq!(r.code, 1);
+        assert!(
+            r.err.contains("other") && r.err.contains("proj"),
+            "{}",
+            r.err
+        );
+        let path = m.home.join(".config/envctl/environments/proj.toml");
+        let r = go(&m, &NO_ENGINE, &["validate", &path.display().to_string()]);
+        assert_eq!(r.code, 0, "{}", r.err);
+    }
+
+    #[test]
+    fn a_missing_file_is_refused_and_named() {
+        let m = machine("proj.toml", GOOD);
+        let r = go(&m, &NO_ENGINE, &["validate", "nope"]);
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("nope.toml"), "{}", r.err);
+    }
+
+    #[test]
+    fn a_bad_name_is_refused() {
+        let m = machine("proj.toml", GOOD);
+        let r = go(&m, &NO_ENGINE, &["validate", "Bad_Name"]);
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("Bad_Name"), "{}", r.err);
+    }
+
+    #[test]
+    fn a_configuration_folder_others_can_write_is_refused_before_reading() {
+        let m = machine("proj.toml", GOOD);
+        let cfg = m.home.join(".config/envctl");
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let r = go(&m, &NO_ENGINE, &["validate", "proj"]);
+        assert_eq!(r.code, 1);
+        assert_eq!(r.out, "");
+        assert!(r.err.contains("configuration folder"), "{}", r.err);
+        // Also when the file is given by path.
+        let path = cfg.join("environments/proj.toml");
+        let r = go(&m, &NO_ENGINE, &["validate", &path.display().to_string()]);
+        assert_eq!(r.code, 1);
+    }
+
+    #[test]
+    fn json_mode_reports_a_refused_lookup_as_a_json_error() {
+        let m = machine("proj.toml", GOOD);
+        let r = go(&m, &NO_ENGINE, &["validate", "nope", "--json"]);
+        assert_eq!(r.code, 1);
+        assert_eq!(r.err, "");
+        let v: serde_json::Value = serde_json::from_str(&r.out).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(
+            v["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("nope.toml")
+        );
+    }
+
+    #[test]
+    fn home_unset_is_refused() {
+        let m = machine("proj.toml", GOOD);
+        let cli = Cli::try_parse_from(["envctl", "validate", "proj"]).unwrap();
+        let ctx = Context {
+            vars: EnvVars::default(),
+            uid: 0,
+            platform: Platform::Linux,
+            podman: None,
+            runner: &NO_ENGINE,
+            fs: &StdFs,
+            is_terminal: false,
+            input: &StdinLines,
+            clock: &SystemClock,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run(&cli, &ctx, &mut out, &mut err), 1);
+        assert!(String::from_utf8(err).unwrap().contains("HOME"));
+        drop(m);
+    }
+
+    #[test]
+    fn only_linux_and_macos_are_supported() {
+        assert_eq!(platform_for_os("linux"), Ok(Platform::Linux));
+        assert_eq!(platform_for_os("macos"), Ok(Platform::MacOs));
+        let e = platform_for_os("windows").unwrap_err();
+        assert!(e.contains("windows") && e.contains("Linux"), "{e}");
+    }
+}

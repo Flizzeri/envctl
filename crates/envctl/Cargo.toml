@@ -1,0 +1,27 @@
+[package]
+name = "envctl"
+version = "0.1.0"
+description = "The envctl command line"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "envctl"
+path = "src/main.rs"
+
+[dependencies]
+envctl-config = { path = "../envctl-config" }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+rustix = { workspace = true, features = ["std", "process", "fs"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

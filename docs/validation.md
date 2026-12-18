@@ -1,6 +1,6 @@
 # Validation
 
-> **Status: specified.** Agreed, not yet implemented.
+> **Status: implemented.**
 
 [Parsing](configuration.md) checks an environment file's shape without
 touching the filesystem. Validation is the second stage: it checks what the
