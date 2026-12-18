@@ -312,7 +312,7 @@ fn a_first_apply_runs_exactly_these_commands_in_this_order() {
             &[("/work/node_modules", 1), ("/home/agent/.cache", 2)],
         ),
         "podman exec -d -u root envctl-proj-ws /usr/local/sbin/envctl-runner".into(),
-        "podman exec -u root envctl-proj-ws test -S /run/envctl/runner.sock".into(),
+        "podman exec -u root envctl-proj-ws /usr/local/sbin/envctl-runner --probe".into(),
         // The volumes, once the runner is ready, in mount order.
         "podman exec -u root envctl-proj-ws stat -c %u /work/node_modules".into(),
         "podman exec -u root envctl-proj-ws chown agent:agent /work/node_modules".into(),
@@ -1837,7 +1837,14 @@ fn a_runner_that_never_comes_up_fails_after_ten_seconds_of_waiting() {
     let script = engine(
         &[],
         &[(
-            &["exec", "-u", "root", "envctl-proj-ws", "test"],
+            &[
+                "exec",
+                "-u",
+                "root",
+                "envctl-proj-ws",
+                "/usr/local/sbin/envctl-runner",
+                "--probe",
+            ],
             Reply::Fails(String::new()),
         )],
     );
@@ -1845,7 +1852,9 @@ fn a_runner_that_never_comes_up_fails_after_ten_seconds_of_waiting() {
     let go = Go::new(&m, &keygen).podman(PODMAN);
     let r = go.run(&["apply", "proj", "--yes"]);
     assert_eq!(r.code, 1);
-    assert!(r.err.contains("runner"), "{}", r.err);
+    assert!(r.err.contains("did not answer on its socket"), "{}", r.err);
+    assert!(r.err.contains("envctl-runner --probe"), "{}", r.err);
+    assert!(!r.err.contains("test -S"), "{}", r.err);
     assert!(r.err.contains("runner.sock"), "{}", r.err);
     let slept = go.clock.slept.borrow();
     assert!(slept.iter().all(|d| d.as_millis() == 200), "{slept:?}");

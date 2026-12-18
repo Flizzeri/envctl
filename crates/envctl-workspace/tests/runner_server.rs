@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use envctl_workspace::protocol::{GATE_PATH, Identity, Request, encode_request, environment};
 use envctl_workspace::runner::{
-    Config, DirectSignaller, HelperSignaller, Ids, LOG_ARGV_MAX, Runner,
+    Config, DirectSignaller, HelperSignaller, Ids, LOG_ARGV_MAX, Probe, Runner, probe_socket,
 };
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 
@@ -832,6 +832,39 @@ fn start_up_refuses_a_non_socket_where_the_socket_goes() {
     let why = start_error(config.clone());
     assert!(why.contains("not a socket"), "{why}");
     assert_eq!(std::fs::read_to_string(&config.socket).unwrap(), "precious");
+}
+
+#[test]
+fn a_second_runner_is_refused_and_the_first_keeps_serving() {
+    need_root!();
+    let fx = fixture();
+    let before = std::fs::metadata(&fx.socket).unwrap().ino();
+    let why = start_error(fx.config.clone());
+    assert_eq!(
+        why,
+        format!("a runner is already listening on {}", fx.socket.display())
+    );
+    assert_eq!(std::fs::metadata(&fx.socket).unwrap().ino(), before);
+    assert_eq!(exec(&fx, &["true"], &[]).0, "EXIT 0");
+}
+
+#[test]
+fn a_probe_is_seen_and_the_server_keeps_serving() {
+    need_root!();
+    let fx = fixture();
+    assert_eq!(probe_socket(&fx.socket), Probe::Listening);
+    assert_eq!(probe_socket(&fx.socket), Probe::Listening);
+    assert_eq!(exec(&fx, &["true"], &[]).0, "EXIT 0");
+}
+
+#[test]
+fn a_probe_from_another_uid_is_refused_and_logged_and_the_server_keeps_serving() {
+    need_root!();
+    let fx = fixture_with(|c| c.peer_uid = 4242);
+    assert_eq!(probe_socket(&fx.socket), Probe::Listening);
+    wait_for("the refusal in the log", 5, || {
+        std::fs::read_to_string(&fx.log).is_ok_and(|l| l.contains("is not allowed"))
+    });
 }
 
 // ---- what std does with supplementary groups ----

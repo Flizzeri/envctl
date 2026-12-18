@@ -260,6 +260,9 @@ pub enum Mode {
         program: String,
         args: Vec<String>,
     },
+    /// `--probe`: connect to the runner's socket, send nothing, close, and
+    /// exit 0 (a runner listens), 1 (none does) or 2 (cannot tell).
+    Probe,
 }
 
 /// The mode for the arguments after the program name. Strict.
@@ -280,6 +283,7 @@ pub fn parse_mode(args: &[String]) -> Result<Mode, String> {
                 .ok_or_else(|| format!("--pgid: {pgid:?} is not a process group id above 1"))?;
             Ok(Mode::Signal { sig, pgid })
         }
+        ["--probe"] => Ok(Mode::Probe),
         ["--exec", "--cwd", cwd, "--", program, rest @ ..] => {
             if !cwd.starts_with('/') {
                 return Err(format!("--cwd: {cwd:?} is not an absolute path"));
@@ -294,7 +298,7 @@ pub fn parse_mode(args: &[String]) -> Result<Mode, String> {
             })
         }
         other => Err(format!(
-            "unknown arguments {other:?}; use no arguments, `--signal <n> --pgid <n>` or `--exec --cwd <dir> -- <program> <args...>`"
+            "unknown arguments {other:?}; use no arguments, `--signal <n> --pgid <n>`, `--exec --cwd <dir> -- <program> <args...>` or `--probe`"
         )),
     }
 }
@@ -380,7 +384,61 @@ pub fn run_helper(mode: &Mode) -> i32 {
             }
         },
         Mode::Exec { cwd, program, args } => exec_as_user(cwd, program, args),
+        Mode::Probe => match probe_socket(Path::new(SOCKET)) {
+            Probe::Failed(why) => {
+                eprintln!(
+                    "envctl-runner: refused: cannot tell whether a runner is listening ({why})"
+                );
+                2
+            }
+            outcome => outcome.exit_code(),
+        },
         Mode::Serve => 2,
+    }
+}
+
+/// What connecting to the runner's socket showed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// A listener accepted the connection.
+    Listening,
+    /// There is no socket, or nobody listens on it.
+    NotListening,
+    /// Anything else, with the reason.
+    Failed(String),
+}
+
+impl Probe {
+    /// The exit code of `--probe`.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Probe::Listening => 0,
+            Probe::NotListening => 1,
+            Probe::Failed(_) => 2,
+        }
+    }
+}
+
+/// Connects to the socket at `path`, sends nothing and closes.
+pub fn probe_socket(path: &Path) -> Probe {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::FileTypeExt;
+    // Linux refuses a connection to a regular file like one to a dead
+    // socket, so look at what is there first.
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_socket() => {
+            return Probe::Failed(format!("{} is not a socket", path.display()));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Probe::NotListening,
+        Err(e) => return Probe::Failed(format!("cannot look at {} ({e})", path.display())),
+    }
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => Probe::Listening,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+            Probe::NotListening
+        }
+        Err(e) => Probe::Failed(format!("cannot connect to {} ({e})", path.display())),
     }
 }
 
@@ -806,11 +864,60 @@ mod tests {
             &["--exec", "--", "ls"],
             &["--cwd", "/work", "--exec", "--", "ls"],
             &["--exec", "--cwd", "/work", "--", ""],
+            &["--probe", "extra"],
+            &["--probe", "--probe"],
             &["--bogus"],
             &["serve"],
         ] {
             assert!(parse_mode(&args(bad)).is_err(), "{bad:?} was accepted");
         }
+    }
+
+    #[test]
+    fn probe_mode_parses() {
+        assert_eq!(parse_mode(&args(&["--probe"])), Ok(Mode::Probe));
+    }
+
+    #[test]
+    fn a_missing_path_is_not_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = probe_socket(&dir.path().join("none.sock"));
+        assert_eq!(outcome, Probe::NotListening);
+        assert_eq!(outcome.exit_code(), 1);
+    }
+
+    #[test]
+    fn a_stale_socket_file_is_not_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stale.sock");
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+        assert_eq!(probe_socket(&path), Probe::NotListening);
+    }
+
+    #[test]
+    fn a_listener_is_listening_and_the_probe_sends_nothing() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let outcome = probe_socket(&path);
+        assert_eq!(outcome, Probe::Listening);
+        assert_eq!(outcome.exit_code(), 0);
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut rest = Vec::new();
+        conn.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn a_regular_file_is_a_failure_with_a_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain");
+        std::fs::write(&path, "x").unwrap();
+        let outcome = probe_socket(&path);
+        assert!(matches!(outcome, Probe::Failed(_)), "{outcome:?}");
+        assert_eq!(outcome.exit_code(), 2);
     }
 
     #[test]

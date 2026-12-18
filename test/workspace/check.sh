@@ -124,7 +124,7 @@ as_root test -x /usr/local/sbin/envctl-runner || { echo "check.sh: the image has
 pm exec -d -u root "$WS" /usr/local/sbin/envctl-runner >/dev/null || { echo "check.sh: cannot start the runner" >&2; exit 1; }
 up=1
 for _ in $(seq 1 20); do
-  if as_root test -S /run/envctl/runner.sock >/dev/null 2>&1; then up=0; break; fi
+  if as_root /usr/local/sbin/envctl-runner --probe >/dev/null 2>&1; then up=0; break; fi
   sleep 0.5
 done
 [ "$up" -eq 0 ] || { echo "check.sh: the runner's socket did not appear within 10 s" >&2; exit 1; }
@@ -284,6 +284,39 @@ case "$out" in
   "envctl-run: refused: cannot reach the runner ("*")") [ "$rc" -eq 126 ]; check 11-runner-stopped $? "exit 126, '$out'" "exit $rc, not 126: $out" ;;
   *) fail 11-runner-stopped "expected the refusal line and exit 126, got exit $rc: $(printf '%s' "$out" | oneline)" ;;
 esac
+
+# ---- 12: the probe tells a live runner from a socket file left behind ----
+# After check 11 no runner runs. Start one again, as the engine does.
+bad=""
+pm exec -d -u root "$WS" /usr/local/sbin/envctl-runner >/dev/null 2>&1
+up=1
+for _ in $(seq 1 20); do
+  if as_root /usr/local/sbin/envctl-runner --probe >/dev/null 2>&1; then up=0; break; fi
+  sleep 0.5
+done
+if [ "$up" -ne 0 ]; then
+  bad="$bad; the runner did not answer the probe within 10 s of starting it"
+else
+  # A runner is listening: the probe says 0.
+  as_root /usr/local/sbin/envctl-runner --probe >/dev/null 2>&1; rc=$?
+  [ "$rc" -eq 0 ] || bad="$bad; --probe with a runner listening exited $rc, expected 0"
+  # A second runner is refused, and the first keeps serving.
+  out=$(as_root /usr/local/sbin/envctl-runner 2>&1); rc=$?
+  case "$out" in *"a runner is already listening"*) ;; *) bad="$bad; the second runner said '$(printf '%s' "$out" | oneline)', expected 'a runner is already listening'" ;; esac
+  [ "$rc" -ne 0 ] || bad="$bad; the second runner exited 0, expected a refusal"
+  out=$(as_claude "$RUN" 'id -u' 2>&1); rc=$?
+  { [ "$rc" -eq 0 ] && [ "$out" = 1000 ]; } || bad="$bad; after the second runner, envctl-run exited $rc with '$(printf '%s' "$out" | oneline)', expected 0 and 1000"
+fi
+# A stopped and started container keeps the socket file but not the runner.
+pm stop -t 0 "$WS" >/dev/null 2>&1
+pm start "$WS" >/dev/null 2>&1 || bad="$bad; cannot start the workspace again"
+if as_root test -S /run/envctl/runner.sock >/dev/null 2>&1; then
+  as_root /usr/local/sbin/envctl-runner --probe >/dev/null 2>&1; rc=$?
+  [ "$rc" -eq 1 ] || bad="$bad; --probe over a stale socket file exited $rc, expected 1"
+else
+  bad="$bad; control failed: the socket file did not survive the restart"
+fi
+check 12-runner-probe "$([ -z "$bad" ]; echo $?)" "--probe: 0 with a runner, a second runner refused and the first still serving, 1 over a stale socket file after a restart" "${bad#; }"
 
 # ---- the image's size, for the record ----
 size=$(pm image inspect -f '{{.Size}}' "$IMAGE")

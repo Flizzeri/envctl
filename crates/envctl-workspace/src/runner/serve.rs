@@ -20,7 +20,7 @@ use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFl
 use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
 
 use super::utc_timestamp;
-use super::{Config, DirInfo, Ids, Sig, StartError, check_run_dir, log_line};
+use super::{Config, DirInfo, Ids, Probe, Sig, StartError, check_run_dir, log_line, probe_socket};
 use crate::protocol::{
     Refusal, Reply, Request, command_line, decode_length, environment, parse_control,
     parse_request, runs_as,
@@ -101,12 +101,22 @@ fn prepare_run_dir(config: &Config) -> Result<(), StartError> {
 fn clear_stale_socket(config: &Config) -> Result<(), StartError> {
     let path = &config.socket;
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(path).map_err(|e| {
-            StartError(format!(
-                "cannot remove the stale socket {} ({e})",
+        Ok(meta) if meta.file_type().is_socket() => match probe_socket(path) {
+            Probe::Listening => start_error(format!(
+                "a runner is already listening on {}",
                 path.display()
-            ))
-        }),
+            )),
+            Probe::NotListening => std::fs::remove_file(path).map_err(|e| {
+                StartError(format!(
+                    "cannot remove the stale socket {} ({e})",
+                    path.display()
+                ))
+            }),
+            Probe::Failed(why) => start_error(format!(
+                "cannot tell whether a runner is listening on {} ({why}); left it alone",
+                path.display()
+            )),
+        },
         Ok(_) => start_error(format!(
             "{} exists and is not a socket; refused to start, because it would be replaced",
             path.display()

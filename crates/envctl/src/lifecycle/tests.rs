@@ -12,7 +12,8 @@ use std::rc::Rc;
 
 const PROXY: &str = "envctl-proj-proxy";
 const WS: &str = "envctl-proj-ws";
-const SOCKET_TEST: &str = "podman exec -u root envctl-proj-ws test -S /run/envctl/runner.sock";
+const PROBE_BIN: &str = "/usr/local/sbin/envctl-runner";
+const PROBE: &str = "podman exec -u root envctl-proj-ws /usr/local/sbin/envctl-runner --probe";
 const START_RUNNER: &str = "podman exec -d -u root envctl-proj-ws /usr/local/sbin/envctl-runner";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,7 +24,7 @@ enum St {
 }
 
 /// A Podman where the proxy and the workspace are in these states, and the
-/// runner's socket test gives these answers in turn (`true`: it is there).
+/// runner's probe gives these answers in turn (`true`: it listens).
 /// What `base` answers comes first.
 fn engine(base: Script, proxy: St, ws: St, socket: &[bool]) -> Script {
     let mut s = base;
@@ -49,7 +50,7 @@ fn engine(base: Script, proxy: St, ws: St, socket: &[bool]) -> Script {
         })
         .collect();
     s.on(
-        &["exec", "-u", "root", WS, "test", "-S"],
+        &["exec", "-u", "root", WS, PROBE_BIN, "--probe"],
         Reply::seq(replies),
     )
     // The volumes are `agent`'s already, unless a test says otherwise.
@@ -125,9 +126,9 @@ fn up_from_fully_stopped_runs_exactly_these_commands_in_this_order() {
         format!("podman start {PROXY}"),
         format!("podman start {WS}"),
         // Not there yet: started, and waited for.
-        SOCKET_TEST.to_owned(),
+        PROBE.to_owned(),
         START_RUNNER.to_owned(),
-        SOCKET_TEST.to_owned(),
+        PROBE.to_owned(),
         // Then each volume, in the record's mount order: `agent`'s already.
         format!("podman exec -u root {WS} stat -c %u /work/node_modules"),
         format!("podman exec -u root {WS} stat -c %u /home/agent/.cache"),
@@ -197,6 +198,32 @@ fn up_rewrites_the_workspace_files_before_starting_the_workspace() {
 }
 
 #[test]
+fn up_starts_the_runner_when_its_socket_file_is_there_but_nobody_listens() {
+    // The socket file outlives a stopped container: the probe says exit 1
+    // (nobody listens), then 0 once the runner is up.
+    let m = applied();
+    let base = Script::new().on(
+        &["exec", "-u", "root", WS, PROBE_BIN, "--probe"],
+        Reply::seq(vec![
+            Reply::Fails(String::new()),
+            Reply::Says(String::new()),
+        ]),
+    );
+    let script = engine(base, St::Running, St::Running, &[true]);
+    let r = up(&m, &script);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let lines = script.lines();
+    assert_eq!(
+        lines.iter().filter(|l| l.as_str() == START_RUNNER).count(),
+        1,
+        "{lines:?}"
+    );
+    let first = crate::apply::tests::position(&lines, PROBE);
+    let start = crate::apply::tests::position(&lines, START_RUNNER);
+    assert!(first < start, "{lines:?}");
+}
+
+#[test]
 fn up_hands_a_fresh_volume_to_agent_after_the_runner_is_ready() {
     let m = applied();
     let base = Script::new().on(
@@ -216,7 +243,7 @@ fn up_hands_a_fresh_volume_to_agent_after_the_runner_is_ready() {
     let r = up(&m, &script);
     assert_eq!(r.code, 0, "{}", r.err);
     let lines = script.lines();
-    let ready = crate::apply::tests::position(&lines, SOCKET_TEST);
+    let ready = crate::apply::tests::position(&lines, PROBE);
     let chown = crate::apply::tests::position(
         &lines,
         &format!("podman exec -u root {WS} chown agent:agent /home/agent/.cache"),

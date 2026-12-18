@@ -283,10 +283,13 @@ pub fn workspace_run(
     Ok(a)
 }
 
+/// The runner binary inside the workspace image.
+const RUNNER_BIN: &str = "/usr/local/sbin/envctl-runner";
+
 pub fn exec_runner(env: &str) -> Vec<String> {
     let mut a = strings(&["exec", "-d", "-u", "root"]);
     a.push(names::workspace(env));
-    a.push("/usr/local/sbin/envctl-runner".into());
+    a.push(RUNNER_BIN.into());
     a
 }
 
@@ -351,11 +354,14 @@ pub fn logs_since(container: &str, since_secs: u64) -> Vec<String> {
     ]
 }
 
-/// The test that the runner's socket is there, run inside the workspace.
-pub fn runner_socket_test(env: &str) -> Vec<String> {
+/// Ask the runner whether one is listening, inside the workspace: it exits
+/// 0 when a runner accepts the connection. A socket file alone proves
+/// nothing, because it outlives a stopped container.
+pub fn runner_probe(env: &str) -> Vec<String> {
     let mut a = strings(&["exec", "-u", "root"]);
     a.push(names::workspace(env));
-    a.extend(strings(&["test", "-S", names::RUNNER_SOCKET]));
+    a.push(RUNNER_BIN.into());
+    a.push("--probe".into());
     a
 }
 
@@ -864,17 +870,16 @@ mod tests {
     }
 
     #[test]
-    fn the_runner_socket_is_tested_inside_the_workspace_as_root() {
+    fn the_runner_is_probed_inside_the_workspace_as_root() {
         assert_eq!(
-            runner_socket_test("p"),
+            runner_probe("p"),
             v(&[
                 "exec",
                 "-u",
                 "root",
                 "envctl-p-ws",
-                "test",
-                "-S",
-                "/run/envctl/runner.sock"
+                "/usr/local/sbin/envctl-runner",
+                "--probe"
             ])
         );
     }
