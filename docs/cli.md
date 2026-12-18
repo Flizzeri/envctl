@@ -139,12 +139,22 @@ plan was saved, it is removed, and `plan` says so.
 Makes the environment match the saved plan, after checking that it still
 can.
 
-1. **Take the environment's lock.** If another `apply` holds it, refuse.
+1. **Take the environment's lock,** once its environment file is found, so a
+   mistyped name leaves nothing behind. If another `apply` holds it,
+   refuse.
 2. **Re-check before acting:**
    - There must be a saved plan. If not, refuse and say to run `plan`.
    - Recompute the plan as `plan` does. If it differs from the saved one
      in any way, a resolved path included, refuse: show what changed and
      say to run `plan` again. What was approved is what gets applied.
+   - Mount points that the saved plan listed and that now exist are not a
+     difference: an earlier failed `apply` may have made them.
+   - Both images must exist, and `podman` must be found in `PATH`.
+   - Every resource the run will use, and every other environment's
+     record (for the SSH entries), is checked now: a resource with an
+     envctl name but not its labels refuses before anything is stopped.
+   - If the saved plan matches what is applied, there is nothing to do:
+     `apply` says so and removes the plan.
 3. **Confirm.** On a terminal, show the summary and ask; only `y` goes on.
    Without a terminal, `--yes` is required. `--yes` never skips step 2.
 4. **When a change needs a restart,** stop the workspace first. If any

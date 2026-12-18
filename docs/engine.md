@@ -98,7 +98,12 @@ file. A file mount would keep showing the old file after the rename.
 **Reload.** A **live** change writes the new file and then runs
 `podman kill --signal HUP envctl-<name>-proxy`. The proxy keeps the old
 list if the new one is invalid, so `apply` reads the proxy's log after the
-signal. If it says `reload_failed` instead of `reload`, `apply` fails.
+signal. It counts the reload events logged before the signal, then waits
+up to 5 s for a new one. Only new events count, because an old `reload` in
+the same second must not hide a `reload_failed`. Any new `reload_failed`,
+or no new event in time, fails `apply`. A running proxy is reloaded the
+same way on every restart, in case an earlier failed `apply` left it with
+an older list.
 
 ## The workspace
 
@@ -136,7 +141,9 @@ podman run -d --name envctl-<name>-ws --hostname envctl-<name> --init
 **Project settings.** Every `rw` bind mount of a folder also gets a
 read-only mount at `<at>/.claude`. That is the folder's own `.claude` if it
 has one, or an empty folder from the state folder if it doesn't, so the
-agent can't create one. The CLI runs as `claude` and loads project
+agent can't create one. A `.claude` that is a symbolic link or a file is
+refused: the agent can write in that folder, and a link would mount any of
+the user's folders as project settings. The CLI runs as `claude` and loads project
 settings from there. A mount in the environment file at that same path
 is refused by `plan`. See [The desktop session](architecture.md#the-desktop-session).
 
@@ -155,6 +162,9 @@ On first `apply`:
 3. Turn both keys into the Podman secrets above. The secrets are
    recreated whenever the workspace is.
 
+Keys that exist are kept. Only one half of a key pair refuses, since
+envctl can't tell which half is right.
+
 The entry in `<state>/ssh_config`:
 
 ```
@@ -170,6 +180,9 @@ Host envctl-<name>
   ForwardX11 no
   KexAlgorithms <from the environment's kex setting>
 ```
+
+The kex setting is part of the applied record, so changing it is a live
+change that rewrites only this entry.
 
 **`podman` is written as its full path**, resolved when the entry is
 written. The desktop app may run `ssh` with a different `PATH`.
