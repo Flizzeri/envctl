@@ -7,6 +7,8 @@ pub const WORKSPACE_IMAGE: &str = "localhost/envctl-workspace:dev";
 pub const PROXY_IMAGE: &str = "localhost/envctl-egress-proxy:dev";
 /// The proxy's name on the internal network.
 pub const PROXY_ALIAS: &str = "envctl-proxy";
+/// Where the runner listens, inside the workspace.
+pub const RUNNER_SOCKET: &str = "/run/envctl/runner.sock";
 /// The label key that names the environment.
 pub const LABEL_ENV: &str = "envctl.env";
 /// The label that marks a resource as envctl's.

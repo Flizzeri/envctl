@@ -10,7 +10,7 @@ use crate::machine::unreachable;
 use crate::preflight::preflight;
 use crate::redacted;
 use crate::report::{ErrorItem, WarningItem, write_errors};
-use crate::run::{Context, check_target};
+use crate::run::{Checked, Context, check_target};
 use crate::sshcfg::{self, IncludeCheck};
 use crate::store;
 use envctl_config::{Engine, Name};
@@ -134,15 +134,30 @@ fn claude_conflicts(desired: &Desired) -> Vec<ErrorItem> {
         .collect()
 }
 
-/// Work out the plan and save it, or say what was refused.
-fn build(name_arg: &str, ctx: &Context<'_>) -> Result<PlanReport, Vec<ErrorItem>> {
+/// An environment name from the command line, or the refusal.
+pub(crate) fn parse_name(name_arg: &str) -> Result<Name, Vec<ErrorItem>> {
     // Only names: a path has no meaning to `apply`, which uses the saved plan.
-    let name = Name::new(name_arg).map_err(|e| {
+    Name::new(name_arg).map_err(|e| {
         refused(
             "environment",
             format!("environment name `{name_arg}` is refused: {e}"),
         )
-    })?;
+    })
+}
+
+/// What `plan` works out from the files and the engine, before it touches
+/// the state folder. `apply` works it out again from scratch, with this.
+pub(crate) struct Computed {
+    pub checked: Checked,
+    pub desired: Desired,
+    /// Warnings of redaction: names shown but never assigned.
+    redaction_warnings: Vec<WarningItem>,
+}
+
+/// Validation, the Docker refusal, `.claude` conflicts, redaction, the
+/// engine's preflight and, on macOS, the machine and what it can reach.
+/// Nothing is written.
+pub(crate) fn compute(name: &Name, ctx: &Context<'_>) -> Result<Computed, Vec<ErrorItem>> {
     let checked = check_target(&Target::Name(name.clone()), ctx)?;
     if checked.env.engine == Engine::Docker {
         return Err(refused(
@@ -151,7 +166,6 @@ fn build(name_arg: &str, ctx: &Context<'_>) -> Result<PlanReport, Vec<ErrorItem>
         ));
     }
     let desired = Desired::build(&checked.env, &checked.validated);
-    let name = name.as_str();
 
     let conflicts = claude_conflicts(&desired);
     if !conflicts.is_empty() {
@@ -171,96 +185,120 @@ fn build(name_arg: &str, ctx: &Context<'_>) -> Result<PlanReport, Vec<ErrorItem>
                 .collect());
         }
     }
+    Ok(Computed {
+        checked,
+        desired,
+        redaction_warnings,
+    })
+}
 
-    let store = store::open(&checked.dirs.state, name, ctx.uid).map_err(|e| refused("state", e))?;
+impl Computed {
+    /// The report for this plan against what was applied. Nothing is saved
+    /// yet: `saved` and `removed_stale_plan` are for the caller to set.
+    pub(crate) fn report(&self, applied: Option<&Desired>) -> PlanReport {
+        let Self {
+            checked,
+            desired,
+            redaction_warnings,
+        } = self;
+        let changes = diff::changes(applied, desired);
+        let mut warnings: Vec<WarningItem> = checked
+            .validated
+            .warnings
+            .iter()
+            .map(WarningItem::from)
+            .collect();
+        warnings.extend(redaction_warnings.iter().cloned());
+        let ssh_config = checked.dirs.state.join("ssh_config");
+        let (include_missing, include_line) = match sshcfg::check(&checked.dirs.home, &ssh_config) {
+            IncludeCheck::Present => (false, None),
+            IncludeCheck::Missing => (
+                true,
+                Some(sshcfg::include_line(&checked.dirs.home, &ssh_config)),
+            ),
+            IncludeCheck::Unknown(reason) => {
+                warnings.push(WarningItem {
+                    path: "ssh_config".into(),
+                    message: format!(
+                        "the `Include` line in ~/.ssh/config could not be checked: {reason}"
+                    ),
+                });
+                (false, None)
+            }
+        };
+        let credentials = desired
+            .workspace
+            .mounts
+            .iter()
+            .filter_map(|m| match m {
+                DMount::Bind {
+                    at,
+                    host,
+                    credentials,
+                    ..
+                } => Some(credentials.iter().map(|c| CredentialItem {
+                    at: at.clone(),
+                    host: host.clone(),
+                    location: c.clone(),
+                })),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let http_rules = desired
+            .proxy
+            .allow
+            .iter()
+            .filter(|r| r.starts_with("http://"))
+            .cloned()
+            .collect();
+        PlanReport {
+            schema: SCHEMA,
+            ok: true,
+            errors: vec![],
+            name: Some(desired.name.clone()),
+            nothing_to_change: changes.is_empty(),
+            removed_stale_plan: false,
+            changes,
+            credentials,
+            mounts: desired.workspace.mounts.clone(),
+            to_create: desired.to_create.clone(),
+            http_rules,
+            warnings,
+            include_missing,
+            include_line,
+            toolchains_ignored: checked
+                .env
+                .toolchains
+                .iter()
+                .map(|t| format!("{}@{}", t.name(), t.version()))
+                .collect(),
+            saved: None,
+        }
+    }
+}
+
+/// Work out the plan and save it, or say what was refused.
+fn build(name_arg: &str, ctx: &Context<'_>) -> Result<PlanReport, Vec<ErrorItem>> {
+    let name = parse_name(name_arg)?;
+    let computed = compute(&name, ctx)?;
+    let name = name.as_str();
+
+    let store = store::open(&computed.checked.dirs.state, name, ctx.uid)
+        .map_err(|e| refused("state", e))?;
     let applied = store
         .read_applied(name)
         .map_err(|e| refused("applied.json", e))?;
-    let changes = diff::changes(applied.as_ref(), &desired);
-    let mut removed_stale_plan = false;
-    let saved = if changes.is_empty() {
-        removed_stale_plan = store.delete_plan().map_err(|e| refused("plan.json", e))?;
-        None
+    let mut report = computed.report(applied.as_ref());
+    if report.changes.is_empty() {
+        report.removed_stale_plan = store.delete_plan().map_err(|e| refused("plan.json", e))?;
     } else {
         let path = store
-            .save_plan(&desired)
+            .save_plan(&computed.desired)
             .map_err(|e| refused("plan.json", e))?;
-        Some(path.display().to_string())
-    };
-
-    let mut warnings: Vec<WarningItem> = checked
-        .validated
-        .warnings
-        .iter()
-        .map(WarningItem::from)
-        .collect();
-    warnings.extend(redaction_warnings);
-    let ssh_config = checked.dirs.state.join("ssh_config");
-    let (include_missing, include_line) = match sshcfg::check(&checked.dirs.home, &ssh_config) {
-        IncludeCheck::Present => (false, None),
-        IncludeCheck::Missing => (
-            true,
-            Some(sshcfg::include_line(&checked.dirs.home, &ssh_config)),
-        ),
-        IncludeCheck::Unknown(reason) => {
-            warnings.push(WarningItem {
-                path: "ssh_config".into(),
-                message: format!(
-                    "the `Include` line in ~/.ssh/config could not be checked: {reason}"
-                ),
-            });
-            (false, None)
-        }
-    };
-    let credentials = desired
-        .workspace
-        .mounts
-        .iter()
-        .filter_map(|m| match m {
-            DMount::Bind {
-                at,
-                host,
-                credentials,
-                ..
-            } => Some(credentials.iter().map(|c| CredentialItem {
-                at: at.clone(),
-                host: host.clone(),
-                location: c.clone(),
-            })),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    let http_rules = desired
-        .proxy
-        .allow
-        .iter()
-        .filter(|r| r.starts_with("http://"))
-        .cloned()
-        .collect();
-    Ok(PlanReport {
-        schema: SCHEMA,
-        ok: true,
-        errors: vec![],
-        name: Some(name.to_owned()),
-        nothing_to_change: changes.is_empty(),
-        removed_stale_plan,
-        changes,
-        credentials,
-        mounts: desired.workspace.mounts,
-        to_create: desired.to_create,
-        http_rules,
-        warnings,
-        include_missing,
-        include_line,
-        toolchains_ignored: checked
-            .env
-            .toolchains
-            .iter()
-            .map(|t| format!("{}@{}", t.name(), t.version()))
-            .collect(),
-        saved,
-    })
+        report.saved = Some(path.display().to_string());
+    }
+    Ok(report)
 }
 
 fn group_title(cost: Cost) -> &'static str {
@@ -272,7 +310,7 @@ fn group_title(cost: Cost) -> &'static str {
     }
 }
 
-fn change_line(c: &Change) -> String {
+pub(crate) fn change_line(c: &Change) -> String {
     let at = c.at.as_deref().unwrap_or("");
     let before = c.before.as_deref().unwrap_or("");
     let after = c.after.as_deref().unwrap_or("");
@@ -281,7 +319,7 @@ fn change_line(c: &Change) -> String {
         "allow_added" => format!("+ allow {after}"),
         "allow_removed" => format!("- allow {before}"),
         "allow_reordered" => "the allow-list's order changed".into(),
-        "ssh_changed" => format!("ssh alias {before} -> {after}"),
+        "ssh_changed" => format!("ssh entry {before} -> {after}"),
         "mount_added" => format!("+ mount at {at}: {after}"),
         "mount_removed" => format!("- mount at {at}: {before}"),
         "mount_changed" => format!("~ mount at {at}:\n      was: {before}\n      now: {after}"),
@@ -294,7 +332,7 @@ fn change_line(c: &Change) -> String {
 
 impl PlanReport {
     /// For a person: errors on `err`; everything else on `out`.
-    fn write_text(&self, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {
+    pub(crate) fn write_text(&self, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {
         write_errors(&self.errors, err)?;
         if !self.ok {
             return Ok(());
@@ -523,6 +561,21 @@ mod tests {
             env_dir(&m).join("plan.json").display().to_string()
         );
         assert_eq!(v["mounts"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn the_saved_plan_carries_the_kex_setting_for_the_ssh_entry() {
+        let text = format!("{GOOD}\n[ssh]\nkex = \"pq-preferred\"\n");
+        let m = machine("proj.toml", &text);
+        let r = plan(&m, &[]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        let v = serde_json::to_value(saved(&m)).unwrap();
+        assert_eq!(v["ssh"]["kex"], "pq-preferred");
+
+        let m = machine("proj.toml", GOOD);
+        plan(&m, &[]);
+        let v = serde_json::to_value(saved(&m)).unwrap();
+        assert_eq!(v["ssh"]["kex"], "pq-only");
     }
 
     // ---- costs ----

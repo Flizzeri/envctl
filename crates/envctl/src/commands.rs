@@ -289,6 +289,33 @@ pub fn rm(container: &str) -> Vec<String> {
     vec!["rm".into(), container.to_owned()]
 }
 
+/// `podman secret rm`.
+pub fn secret_rm(secret: &str) -> Vec<String> {
+    vec!["secret".into(), "rm".into(), secret.to_owned()]
+}
+
+/// What a container logged since `since_secs` (Unix time).
+pub fn logs_since(container: &str, since_secs: u64) -> Vec<String> {
+    vec![
+        "logs".into(),
+        "--since".into(),
+        since_secs.to_string(),
+        container.to_owned(),
+    ]
+}
+
+/// The test that the runner's socket is there, run inside the workspace.
+pub fn runner_socket_test(env: &str) -> Vec<String> {
+    let mut a = strings(&["exec", "-u", "root"]);
+    a.push(names::workspace(env));
+    a.extend(strings(&["test", "-S", names::RUNNER_SOCKET]));
+    a
+}
+
+pub fn image_exists(image: &str) -> Vec<String> {
+    vec!["image".into(), "exists".into(), image.to_owned()]
+}
+
 pub fn ps(env: &str) -> Vec<String> {
     vec![
         "ps".into(),
@@ -680,5 +707,41 @@ mod tests {
                 v(&[word, "inspect", "--format", "json", "n"])
             );
         }
+    }
+
+    #[test]
+    fn removing_a_secret_and_asking_whether_an_image_exists() {
+        assert_eq!(
+            secret_rm("envctl-p-hostkey"),
+            v(&["secret", "rm", "envctl-p-hostkey"])
+        );
+        assert_eq!(
+            image_exists("localhost/envctl-egress-proxy:dev"),
+            v(&["image", "exists", "localhost/envctl-egress-proxy:dev"])
+        );
+    }
+
+    #[test]
+    fn the_proxy_log_is_read_from_a_time() {
+        assert_eq!(
+            logs_since("envctl-p-proxy", 1_700_000_000),
+            v(&["logs", "--since", "1700000000", "envctl-p-proxy"])
+        );
+    }
+
+    #[test]
+    fn the_runner_socket_is_tested_inside_the_workspace_as_root() {
+        assert_eq!(
+            runner_socket_test("p"),
+            v(&[
+                "exec",
+                "-u",
+                "root",
+                "envctl-p-ws",
+                "test",
+                "-S",
+                "/run/envctl/runner.sock"
+            ])
+        );
     }
 }

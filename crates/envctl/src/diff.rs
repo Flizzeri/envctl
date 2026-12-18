@@ -2,7 +2,7 @@
 //! sorting every difference by what it costs. See "Changes and their cost"
 //! in `docs/architecture.md`.
 
-use crate::desired::{AccessName, DMount, Desired};
+use crate::desired::{AccessName, DMount, Desired, KexName, SshEntry};
 use serde::Serialize;
 
 /// What a change costs.
@@ -56,8 +56,8 @@ pub fn changes(applied: Option<&Desired>, desired: &Desired) -> Vec<Change> {
             Cost::Live,
             "ssh_changed",
             None,
-            Some(&have.ssh.alias),
-            Some(&desired.ssh.alias),
+            Some(&ssh_text(&have.ssh)),
+            Some(&ssh_text(&desired.ssh)),
         ));
     }
 
@@ -122,6 +122,15 @@ pub fn changes(applied: Option<&Desired>, desired: &Desired) -> Vec<Change> {
         ));
     }
     out
+}
+
+/// An SSH entry in one line, for a change.
+fn ssh_text(ssh: &SshEntry) -> String {
+    let kex = match ssh.kex {
+        KexName::PqOnly => "pq-only",
+        KexName::PqPreferred => "pq-preferred",
+    };
+    format!("{} (kex {kex})", ssh.alias)
 }
 
 fn change(
@@ -321,6 +330,16 @@ mod tests {
         );
         let mut want = sample();
         want.ssh.alias = "envctl-other".into();
+        assert_eq!(
+            kinds(&changes(Some(&sample()), &want)),
+            [(Cost::Live, "ssh_changed")]
+        );
+    }
+
+    #[test]
+    fn a_different_kex_is_a_live_ssh_change() {
+        let mut want = sample();
+        want.ssh.kex = KexName::PqPreferred;
         assert_eq!(
             kinds(&changes(Some(&sample()), &want)),
             [(Cost::Live, "ssh_changed")]

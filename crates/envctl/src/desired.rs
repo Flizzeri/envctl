@@ -2,7 +2,7 @@
 //! `apply` records once it is done. It is engine-independent: engine
 //! resource names are the engine layer's business.
 
-use envctl_config::{Access, Environment, HostKind, Mount, MountCheck, Validated};
+use envctl_config::{Access, Environment, HostKind, Kex, Mount, MountCheck, Validated};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -54,6 +54,27 @@ pub struct Workspace {
 #[serde(deny_unknown_fields)]
 pub struct SshEntry {
     pub alias: String,
+    /// The key exchange setting, which the entry in `ssh_config` is
+    /// written from.
+    pub kex: KexName,
+}
+
+/// `ssh.kex`, as saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KexName {
+    #[serde(rename = "pq-only")]
+    PqOnly,
+    #[serde(rename = "pq-preferred")]
+    PqPreferred,
+}
+
+impl KexName {
+    pub fn kex(self) -> Kex {
+        match self {
+            Self::PqOnly => Kex::PqOnly,
+            Self::PqPreferred => Kex::PqPreferred,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +252,10 @@ impl Desired {
             to_create,
             ssh: SshEntry {
                 alias: format!("envctl-{}", env.name.as_str()),
+                kex: match env.ssh.kex {
+                    Kex::PqOnly => KexName::PqOnly,
+                    Kex::PqPreferred => KexName::PqPreferred,
+                },
             },
             volumes: None,
         }

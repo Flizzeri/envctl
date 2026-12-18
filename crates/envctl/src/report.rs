@@ -31,7 +31,7 @@ pub struct ErrorItem {
     pub message: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct WarningItem {
     pub path: String,
     pub message: String,

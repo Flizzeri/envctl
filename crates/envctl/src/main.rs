@@ -5,10 +5,11 @@ use clap::Parser;
 use envctl::cli::Cli;
 use envctl::dirs::EnvVars;
 use envctl::engine::SystemRunner;
+use envctl::inject::{StdinLines, SystemClock};
 use envctl::run::{Context, platform_for_os, run};
 use envctl_config::StdFs;
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -50,6 +51,9 @@ fn main() -> ExitCode {
         podman: find_in_path("podman", std::env::var_os("PATH").as_deref()),
         runner: &SystemRunner,
         fs: &StdFs,
+        is_terminal: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        input: &StdinLines,
+        clock: &SystemClock,
     };
     let mut stdout = std::io::stdout().lock();
     let code = run(&cli, &ctx, &mut stdout, &mut stderr);

@@ -21,7 +21,7 @@ pub enum ReadError {
 }
 
 /// The most redaction accepts, in bytes (1 MiB).
-const MAX_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 1024 * 1024;
 
 /// The file's first `max + 1` bytes at most. It must be a regular file and
 /// not a symbolic link, and what is opened must be what was checked.

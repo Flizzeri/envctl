@@ -4,10 +4,12 @@
 
 use crate::desired::{Desired, SCHEMA};
 use crate::dirs::{FolderError, check_folder};
+use crate::hostwrite::{HostError, write_atomic};
+use envctl_config::Name;
 use rustix::fs::{FlockOperation, flock};
 use rustix::io::Errno;
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -22,6 +24,8 @@ pub enum StoreError {
     Busy { path: PathBuf },
     #[error("`{}` {reason}; refused, because envctl does not guess what was applied", path.display())]
     BadRecord { path: PathBuf, reason: String },
+    #[error("{0}")]
+    Host(#[from] HostError),
     #[error("cannot {action} `{}`: {source}", path.display())]
     Io {
         action: &'static str,
@@ -71,6 +75,53 @@ pub fn open(state: &Path, name: &str, uid: u32) -> Result<Locked, StoreError> {
     }
 }
 
+/// Every environment's record of what was applied, sorted by name: each
+/// folder of `state` that holds an `applied.json`. A record that cannot be
+/// trusted refuses, naming the environment, because the SSH entries are
+/// written from them.
+pub fn applied_records(state: &Path, uid: u32) -> Result<Vec<Desired>, StoreError> {
+    let entries = std::fs::read_dir(state).map_err(io("list", state))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(io("list", state))?;
+        // Only real folders: a file or a link is not an environment.
+        if entry
+            .file_type()
+            .map_err(io("inspect", &entry.path()))?
+            .is_dir()
+        {
+            names.push(entry.file_name());
+        }
+    }
+    names.sort();
+    let mut records = Vec::new();
+    for name in names {
+        let dir = state.join(&name);
+        let file = dir.join("applied.json");
+        match std::fs::symlink_metadata(&file) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io("inspect", &file)(e)),
+        }
+        // Whoever can write here can write the record, and the record
+        // decides what goes into `ssh_config`.
+        check_folder(&dir, "environment's state folder", uid)?;
+        let name = name.to_string_lossy();
+        if let Err(e) = Name::new(&name) {
+            return Err(StoreError::BadRecord {
+                path: file,
+                reason: format!(
+                    "belongs to a folder whose name `{name}` is not an environment name ({e})"
+                ),
+            });
+        }
+        if let Some(record) = read_record(&file, &name)? {
+            records.push(record);
+        }
+    }
+    Ok(records)
+}
+
 fn io<'a>(action: &'static str, path: &'a Path) -> impl FnOnce(std::io::Error) -> StoreError + 'a {
     move |source| StoreError::Io {
         action,
@@ -82,6 +133,48 @@ fn io<'a>(action: &'static str, path: &'a Path) -> impl FnOnce(std::io::Error) -
 /// The most of a record that is read.
 const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 
+/// The record or plan in `path`, which must be a regular file of this
+/// schema, for the environment `name`. `None` when there is no file.
+fn read_record(path: &Path, name: &str) -> Result<Option<Desired>, StoreError> {
+    let bad = |reason: String| StoreError::BadRecord {
+        path: path.to_path_buf(),
+        reason,
+    };
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Err(bad("is not a regular file".into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io("inspect", path)(e)),
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|f| f.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(io("read", path))?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(bad(format!("is larger than {MAX_RECORD_BYTES} bytes")));
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| bad(format!("is not valid JSON ({e})")))?;
+    match value.get("schema").and_then(serde_json::Value::as_u64) {
+        Some(s) if s == u64::from(SCHEMA) => {}
+        Some(s) => {
+            return Err(bad(format!(
+                "has schema {s}, but this envctl reads schema {SCHEMA}"
+            )));
+        }
+        None => return Err(bad("has no `schema` number".into())),
+    }
+    let record: Desired =
+        serde_json::from_value(value).map_err(|e| bad(format!("is not a valid record ({e})")))?;
+    if record.name != name {
+        return Err(bad(format!(
+            "records the environment `{}`, not `{name}`",
+            record.name
+        )));
+    }
+    Ok(Some(record))
+}
+
 impl Locked {
     pub fn plan_path(&self) -> PathBuf {
         self.dir.join("plan.json")
@@ -90,76 +183,34 @@ impl Locked {
     /// The record of what was applied, if there is one. It must be a
     /// regular file of this schema and this environment.
     pub fn read_applied(&self, name: &str) -> Result<Option<Desired>, StoreError> {
-        let path = self.dir.join("applied.json");
-        let bad = |reason: String| StoreError::BadRecord {
-            path: path.clone(),
-            reason,
-        };
-        match std::fs::symlink_metadata(&path) {
-            Ok(m) if m.is_file() => {}
-            Ok(_) => return Err(bad("is not a regular file".into())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(io("inspect", &path)(e)),
-        }
-        let mut bytes = Vec::new();
-        File::open(&path)
-            .and_then(|f| f.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes))
-            .map_err(io("read", &path))?;
-        if bytes.len() as u64 > MAX_RECORD_BYTES {
-            return Err(bad(format!("is larger than {MAX_RECORD_BYTES} bytes")));
-        }
-        let value: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|e| bad(format!("is not valid JSON ({e})")))?;
-        match value.get("schema").and_then(serde_json::Value::as_u64) {
-            Some(s) if s == u64::from(SCHEMA) => {}
-            Some(s) => {
-                return Err(bad(format!(
-                    "has schema {s}, but this envctl reads schema {SCHEMA}"
-                )));
-            }
-            None => return Err(bad("has no `schema` number".into())),
-        }
-        let record: Desired = serde_json::from_value(value)
-            .map_err(|e| bad(format!("is not a valid record ({e})")))?;
-        if record.name != name {
-            return Err(bad(format!(
-                "records the environment `{}`, not `{name}`",
-                record.name
-            )));
-        }
-        Ok(Some(record))
+        read_record(&self.dir.join("applied.json"), name)
+    }
+
+    /// The saved plan, if there is one: a regular file of this schema and
+    /// this environment, as a record is.
+    pub fn read_plan(&self, name: &str) -> Result<Option<Desired>, StoreError> {
+        read_record(&self.plan_path(), name)
     }
 
     /// Write `plan.json` atomically, mode 0600, and return its path.
     pub fn save_plan(&self, desired: &Desired) -> Result<PathBuf, StoreError> {
-        let path = self.plan_path();
-        let tmp = self.dir.join(".plan.json.tmp");
-        let mut text = serde_json::to_vec_pretty(desired).map_err(|e| StoreError::Io {
-            action: "serialize the plan for",
+        self.write_json("plan.json", desired)
+    }
+
+    /// Write `applied.json` atomically, mode 0600, and return its path.
+    pub fn write_applied(&self, record: &Desired) -> Result<PathBuf, StoreError> {
+        self.write_json("applied.json", record)
+    }
+
+    fn write_json(&self, file: &str, value: &Desired) -> Result<PathBuf, StoreError> {
+        let path = self.dir.join(file);
+        let mut text = serde_json::to_vec_pretty(value).map_err(|e| StoreError::Io {
+            action: "serialize",
             path: path.clone(),
             source: e.into(),
         })?;
         text.push(b'\n');
-        // The lock is held, so a leftover can only be from a crash.
-        match std::fs::remove_file(&tmp) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(io("remove", &tmp)(e));
-            }
-            _ => {}
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(io("create", &tmp))?;
-        file.write_all(&text)
-            .and_then(|()| file.sync_all())
-            .map_err(io("write", &tmp))?;
-        std::fs::rename(&tmp, &path).map_err(io("rename into place", &path))?;
-        File::open(&self.dir)
-            .and_then(|d| d.sync_all())
-            .map_err(io("sync", &self.dir))?;
+        write_atomic(&path, &text, 0o600)?;
         Ok(path)
     }
 
@@ -331,5 +382,111 @@ mod tests {
         std::os::unix::fs::symlink(l.dir.join("lock"), &p).unwrap();
         let e = l.read_applied("proj").unwrap_err();
         assert!(matches!(e, StoreError::BadRecord { .. }), "{e}");
+    }
+
+    #[test]
+    fn the_saved_plan_reads_back_and_a_missing_or_bad_one_is_told_apart() {
+        let (_t, state) = state();
+        let l = open(&state, "proj", uid()).unwrap();
+        assert_eq!(l.read_plan("proj").unwrap(), None);
+        l.save_plan(&sample()).unwrap();
+        assert_eq!(l.read_plan("proj").unwrap(), Some(sample()));
+        // An applied record is not a plan.
+        assert_eq!(l.read_applied("proj").unwrap(), None);
+
+        std::fs::write(l.plan_path(), "not json").unwrap();
+        let e = l.read_plan("proj").unwrap_err();
+        assert!(matches!(e, StoreError::BadRecord { .. }), "{e}");
+        assert!(e.to_string().contains("plan.json"), "{e}");
+
+        let mut other = sample();
+        other.name = "other".into();
+        std::fs::write(l.plan_path(), serde_json::to_vec(&other).unwrap()).unwrap();
+        let e = l.read_plan("proj").unwrap_err();
+        assert!(e.to_string().contains("other"), "{e}");
+    }
+
+    #[test]
+    fn write_applied_is_atomic_mode_0600_and_reads_back() {
+        let (_t, state) = state();
+        let l = open(&state, "proj", uid()).unwrap();
+        let mut record = sample();
+        record.volumes = Some([("/home/agent/.cache".to_owned(), 1)].into());
+        let path = l.write_applied(&record).unwrap();
+        assert_eq!(path, state.join("proj/applied.json"));
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(l.read_applied("proj").unwrap(), Some(record));
+        l.write_applied(&sample()).unwrap();
+        assert_eq!(l.read_applied("proj").unwrap(), Some(sample()));
+        let names: Vec<_> = std::fs::read_dir(state.join("proj"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(
+            names.iter().all(|n| n == "applied.json" || n == "lock"),
+            "{names:?}"
+        );
+    }
+
+    fn applied_in(state: &Path, name: &str) -> Desired {
+        let mut d = sample();
+        d.name = name.into();
+        let dir = state.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        set_mode(&dir, 0o700);
+        std::fs::write(dir.join("applied.json"), serde_json::to_vec(&d).unwrap()).unwrap();
+        d
+    }
+
+    #[test]
+    fn every_record_is_listed_sorted_and_what_is_not_one_is_left_out() {
+        let (_t, state) = state();
+        std::fs::create_dir_all(&state).unwrap();
+        set_mode(&state, 0o700);
+        let b = applied_in(&state, "bravo");
+        let a = applied_in(&state, "alpha");
+        // An environment never applied, a file, and a link are not records.
+        std::fs::create_dir(state.join("unapplied")).unwrap();
+        std::fs::write(state.join("ssh_config"), "x").unwrap();
+        std::os::unix::fs::symlink(state.join("alpha"), state.join("link")).unwrap();
+        assert_eq!(applied_records(&state, uid()).unwrap(), [a, b]);
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_trusted_refuses_and_names_the_environment() {
+        let (_t, state) = state();
+        std::fs::create_dir_all(&state).unwrap();
+        set_mode(&state, 0o700);
+        applied_in(&state, "alpha");
+        let bad = state.join("bravo");
+        std::fs::create_dir(&bad).unwrap();
+        set_mode(&bad, 0o700);
+        std::fs::write(bad.join("applied.json"), "garbage").unwrap();
+        let e = applied_records(&state, uid()).unwrap_err();
+        assert!(e.to_string().contains("bravo"), "{e}");
+
+        // A record that names another environment.
+        let mut d = sample();
+        d.name = "other".into();
+        std::fs::write(bad.join("applied.json"), serde_json::to_vec(&d).unwrap()).unwrap();
+        let e = applied_records(&state, uid()).unwrap_err();
+        assert!(e.to_string().contains("bravo"), "{e}");
+
+        // A folder others can write to: its record could be anyone's.
+        applied_in(&state, "bravo");
+        set_mode(&bad, 0o770);
+        let e = applied_records(&state, uid()).unwrap_err();
+        assert!(matches!(e, StoreError::Folder(_)), "{e}");
+        assert!(e.to_string().contains("bravo"), "{e}");
+    }
+
+    #[test]
+    fn a_record_whose_name_is_not_a_valid_name_refuses() {
+        let (_t, state) = state();
+        std::fs::create_dir_all(&state).unwrap();
+        set_mode(&state, 0o700);
+        applied_in(&state, "Bad Name");
+        let e = applied_records(&state, uid()).unwrap_err();
+        assert!(e.to_string().contains("Bad Name"), "{e}");
     }
 }

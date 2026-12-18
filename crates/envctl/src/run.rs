@@ -5,6 +5,7 @@ use crate::cli::{Cli, Command, ValidateArgs};
 use crate::dirs::{Dirs, EnvVars, check_folder};
 use crate::engine::{EngineError, Runner, engine_socket};
 use crate::envfile::{EnvFile, Target};
+use crate::inject::{Clock, LineSource};
 use crate::machine::{Machine, machine};
 use crate::report::{ErrorItem, Report};
 use envctl_config::{Engine, Environment, HostFs, Inputs, Platform, Validated};
@@ -21,6 +22,11 @@ pub struct Context<'a> {
     pub podman: Option<std::path::PathBuf>,
     pub runner: &'a dyn Runner,
     pub fs: &'a dyn HostFs,
+    /// Whether input and output are a terminal, where `apply` may ask.
+    pub is_terminal: bool,
+    /// Where the answer to a question is read from.
+    pub input: &'a dyn LineSource,
+    pub clock: &'a dyn Clock,
 }
 
 /// The platform rules for an operating system name (`std::env::consts::OS`),
@@ -41,6 +47,7 @@ pub fn run(cli: &Cli, ctx: &Context<'_>, out: &mut dyn Write, err: &mut dyn Writ
     let written = match &cli.command {
         Command::Validate(args) => validate(args, ctx, out, err),
         Command::Plan(args) => crate::plan::run(args, ctx, out, err),
+        Command::Apply(args) => crate::apply::run(args, ctx, out, err),
         other => writeln!(err, "envctl {}: not implemented yet", other.name()).map(|()| 1),
     };
     // If the output itself cannot be written (a closed pipe), there is
@@ -152,6 +159,7 @@ pub(crate) fn check_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inject::{StdinLines, SystemClock};
     use crate::testutil::{FakeRunner, GOOD, NO_ENGINE, go, machine};
     use clap::Parser;
     use envctl_config::StdFs;
@@ -354,6 +362,9 @@ mod tests {
             podman: None,
             runner: &NO_ENGINE,
             fs: &StdFs,
+            is_terminal: false,
+            input: &StdinLines,
+            clock: &SystemClock,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(run(&cli, &ctx, &mut out, &mut err), 1);
@@ -364,12 +375,7 @@ mod tests {
     #[test]
     fn the_other_commands_are_not_implemented_yet() {
         let m = machine("proj.toml", GOOD);
-        for args in [
-            &["apply", "proj", "--yes"][..],
-            &["up", "proj"],
-            &["down", "proj"],
-            &["status"],
-        ] {
+        for args in [&["up", "proj"][..], &["down", "proj"], &["status"]] {
             let r = go(&m, &NO_ENGINE, args);
             assert_eq!(r.code, 1, "{args:?}");
             assert!(r.err.contains("not implemented yet"), "{args:?}: {}", r.err);

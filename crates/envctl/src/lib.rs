@@ -1,5 +1,6 @@
 //! The envctl command line. See `docs/cli.md`.
 
+pub mod apply;
 pub mod cli;
 pub mod commands;
 pub mod desired;
@@ -8,6 +9,8 @@ pub mod dirs;
 pub mod engine;
 pub mod envfile;
 pub mod guard;
+pub mod hostwrite;
+pub mod inject;
 pub mod machine;
 pub mod names;
 pub mod plan;
@@ -17,6 +20,7 @@ pub mod report;
 pub mod run;
 pub mod sshcfg;
 pub mod sshentry;
+pub mod statefiles;
 pub mod store;
 #[cfg(test)]
 mod testutil;
