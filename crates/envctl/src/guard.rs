@@ -33,6 +33,20 @@ pub fn check_ours(
     env: &str,
     name: &str,
 ) -> Result<Presence, EngineError> {
+    Ok(match inspect_ours(runner, kind, env, name)? {
+        Some(_) => Presence::Ours,
+        None => Presence::Absent,
+    })
+}
+
+/// Like [`check_ours`], and for a resource that is ours, what `inspect`
+/// said of it, for whoever needs more than that it is there.
+pub fn inspect_ours(
+    runner: &dyn Runner,
+    kind: Kind,
+    env: &str,
+    name: &str,
+) -> Result<Option<serde_json::Value>, EngineError> {
     let args = exists(kind, name);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     // `exists` exits 1 for a resource that is not there. A podman that is
@@ -44,7 +58,7 @@ pub fn check_ours(
             reason: e.to_string(),
         })?;
     if !out.success {
-        return Ok(Presence::Absent);
+        return Ok(None);
     }
 
     let command = inspect(kind, name);
@@ -79,7 +93,7 @@ pub fn check_ours(
             .is_some_and(|(k, v)| found.get(k) == Some(&v))
     });
     if ours {
-        Ok(Presence::Ours)
+        Ok(Some(item.clone()))
     } else {
         Err(EngineError::NotOurs {
             kind: kind.word().into(),
@@ -87,6 +101,28 @@ pub fn check_ours(
             env: env.into(),
         })
     }
+}
+
+/// The names of the environment's containers (proxy first, then workspace)
+/// that do not exist. Only `exists` is asked: a container is there or it is
+/// not, and whose it is is [`check_ours`]'s question.
+pub fn missing_containers(runner: &dyn Runner, env: &str) -> Result<Vec<String>, EngineError> {
+    let mut missing = Vec::new();
+    for name in [names::proxy(env), names::workspace(env)] {
+        let args = exists(Kind::Container, &name);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out =
+            runner
+                .run("podman", &refs, ASK_LIMIT)
+                .map_err(|e| EngineError::NotAnswering {
+                    command: format!("podman {}", args.join(" ")),
+                    reason: e.to_string(),
+                })?;
+        if !out.success {
+            missing.push(name);
+        }
+    }
+    Ok(missing)
 }
 
 #[cfg(test)]
@@ -196,6 +232,40 @@ mod tests {
     fn podman_not_answering_to_exists_is_refused() {
         let s = Script::new().on(&exists(Kind::Volume, "n"), Reply::TimedOut);
         let e = check_ours(&s, Kind::Volume, "p", "n").unwrap_err();
+        assert!(matches!(e, EngineError::NotAnswering { .. }), "{e}");
+    }
+
+    #[test]
+    fn the_missing_containers_are_named_proxy_first_and_only_exists_is_asked() {
+        let both = |proxy: bool, ws: bool| {
+            let reply = |there: bool| {
+                if there {
+                    Reply::Says(String::new())
+                } else {
+                    Reply::Fails(String::new())
+                }
+            };
+            Script::new()
+                .on(&["container", "exists", "envctl-p-proxy"], reply(proxy))
+                .on(&["container", "exists", "envctl-p-ws"], reply(ws))
+        };
+        for (proxy, ws, expected) in [
+            (true, true, vec![]),
+            (false, true, vec!["envctl-p-proxy"]),
+            (true, false, vec!["envctl-p-ws"]),
+            (false, false, vec!["envctl-p-proxy", "envctl-p-ws"]),
+        ] {
+            let s = both(proxy, ws);
+            assert_eq!(missing_containers(&s, "p").unwrap(), expected);
+            assert_eq!(
+                s.commands(),
+                [
+                    exists(Kind::Container, "envctl-p-proxy"),
+                    exists(Kind::Container, "envctl-p-ws")
+                ]
+            );
+        }
+        let e = missing_containers(&Script::new(), "p").unwrap_err();
         assert!(matches!(e, EngineError::NotAnswering { .. }), "{e}");
     }
 }

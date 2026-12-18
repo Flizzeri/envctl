@@ -3,9 +3,10 @@
 //! "`envctl plan <name>`" in `docs/cli.md`.
 
 use crate::cli::PlanArgs;
-use crate::desired::{AccessName, DMount, Desired, KindName, ToCreate};
+use crate::desired::{AccessName, Applied, DMount, Desired, KindName, ToCreate};
 use crate::diff::{self, Change, Cost};
 use crate::envfile::Target;
+use crate::guard::missing_containers;
 use crate::machine::unreachable;
 use crate::preflight::preflight;
 use crate::redacted;
@@ -58,6 +59,35 @@ pub struct PlanReport {
 }
 
 impl PlanReport {
+    /// A restart change for each of these containers, which the engine does
+    /// not have though the environment was applied: `apply` makes them again.
+    pub(crate) fn add_missing_containers(&mut self, missing: &[String]) {
+        for name in missing {
+            self.changes.push(Change {
+                cost: Cost::Restart,
+                kind: "container_missing",
+                at: Some(name.clone()),
+                before: None,
+                after: None,
+            });
+        }
+        self.nothing_to_change = self.changes.is_empty();
+    }
+
+    /// When nothing else changed but the environment file's text differs
+    /// from the record's, one live change: `apply` records the new text.
+    pub(crate) fn add_text_change(&mut self, applied: Option<&Applied>, text: &str) {
+        if self.changes.is_empty() && applied.is_some_and(|a| a.source != text) {
+            self.changes.push(Change {
+                cost: Cost::Live,
+                kind: "file_text_changed",
+                at: None,
+                before: None,
+                after: None,
+            });
+            self.nothing_to_change = false;
+        }
+    }
     fn refused(errors: Vec<ErrorItem>) -> Self {
         Self {
             schema: SCHEMA,
@@ -289,12 +319,20 @@ fn build(name_arg: &str, ctx: &Context<'_>) -> Result<PlanReport, Vec<ErrorItem>
     let applied = store
         .read_applied(name)
         .map_err(|e| refused("applied.json", e))?;
-    let mut report = computed.report(applied.as_ref());
+    let mut report = computed.report(applied.as_ref().map(|a| &a.desired));
+    if applied.is_some() {
+        let missing = missing_containers(ctx.runner, name).map_err(|e| refused("podman", e))?;
+        report.add_missing_containers(&missing);
+        report.add_text_change(applied.as_ref(), &computed.checked.source);
+    }
     if report.changes.is_empty() {
         report.removed_stale_plan = store.delete_plan().map_err(|e| refused("plan.json", e))?;
     } else {
         let path = store
-            .save_plan(&computed.desired)
+            .save_plan(&Applied {
+                desired: computed.desired.clone(),
+                source: computed.checked.source.clone(),
+            })
             .map_err(|e| refused("plan.json", e))?;
         report.saved = Some(path.display().to_string());
     }
@@ -326,6 +364,8 @@ pub(crate) fn change_line(c: &Change) -> String {
         "mounts_reordered" => "the mounts' order changed".into(),
         "mount_point_missing" => format!("mount point to create: {at}"),
         "image_changed" => format!("image {before} -> {after}"),
+        "file_text_changed" => "the environment file's text changed, but nothing it describes did; apply records the new text".into(),
+        "container_missing" => format!("container {at} is missing: it will be created again"),
         other => other.to_owned(),
     }
 }
@@ -439,7 +479,7 @@ impl PlanReport {
 
 #[cfg(test)]
 mod tests {
-    use crate::desired::Desired;
+    use crate::desired::{Applied, Desired};
     use crate::testutil::{
         GOOD, INFO, Machine, NO_ENGINE, Ran, Reply, Script, go, go_on, info_json, machine,
     };
@@ -447,10 +487,19 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
 
+    /// A rootless Podman 5 where both containers of `proj` exist.
+    fn present() -> Script {
+        Script::podman_ok().on(&["container", "exists"], Reply::Says(String::new()))
+    }
+
     fn plan(m: &Machine, extra: &[&str]) -> Ran {
+        plan_with(m, &present(), extra)
+    }
+
+    fn plan_with(m: &Machine, script: &Script, extra: &[&str]) -> Ran {
         let mut args = vec!["plan", "proj"];
         args.extend_from_slice(extra);
-        go(m, &Script::podman_ok(), &args)
+        go(m, script, &args)
     }
 
     fn env_dir(m: &Machine) -> PathBuf {
@@ -461,17 +510,21 @@ mod tests {
         std::fs::metadata(p).unwrap().mode() & 0o7777
     }
 
-    fn saved(m: &Machine) -> Desired {
+    fn saved_plan(m: &Machine) -> Applied {
         serde_json::from_slice(&std::fs::read(env_dir(m).join("plan.json")).unwrap()).unwrap()
     }
 
+    fn saved(m: &Machine) -> Desired {
+        saved_plan(m).desired
+    }
+
     /// Record what the last plan said as applied (changed by `edit`), and
-    /// remove the plan.
+    /// remove the plan. The record keeps the file text the plan saw.
     fn apply_by_hand(m: &Machine, edit: impl FnOnce(&mut Desired)) {
-        let mut d = saved(m);
-        edit(&mut d);
+        let mut record = saved_plan(m);
+        edit(&mut record.desired);
         let applied = env_dir(m).join("applied.json");
-        std::fs::write(&applied, serde_json::to_vec(&d).unwrap()).unwrap();
+        std::fs::write(&applied, serde_json::to_vec(&record).unwrap()).unwrap();
         std::fs::set_permissions(&applied, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::remove_file(env_dir(m).join("plan.json")).unwrap();
     }
@@ -600,9 +653,10 @@ mod tests {
     /// Change the applied record in place.
     fn edit_applied(m: &Machine, edit: impl FnOnce(&mut Desired)) {
         let applied = env_dir(m).join("applied.json");
-        let mut d: Desired = serde_json::from_slice(&std::fs::read(&applied).unwrap()).unwrap();
-        edit(&mut d);
-        std::fs::write(&applied, serde_json::to_vec(&d).unwrap()).unwrap();
+        let mut record: Applied =
+            serde_json::from_slice(&std::fs::read(&applied).unwrap()).unwrap();
+        edit(&mut record.desired);
+        std::fs::write(&applied, serde_json::to_vec(&record).unwrap()).unwrap();
     }
 
     #[test]
@@ -746,6 +800,104 @@ mod tests {
         std::fs::create_dir(m.home.join("code/missing")).unwrap();
         let v = json(&plan(&m, &["--json"]));
         assert_eq!(v["nothing_to_change"], true);
+    }
+
+    // ---- a container removed by hand ----
+
+    const PROXY_NAME: &str = "envctl-proj-proxy";
+    const WS_NAME: &str = "envctl-proj-ws";
+
+    /// Podman where only the containers in `there` exist.
+    fn only(there: &[&str]) -> Script {
+        let mut s = Script::podman_ok();
+        for name in [PROXY_NAME, WS_NAME] {
+            let reply = if there.contains(&name) {
+                Reply::Says(String::new())
+            } else {
+                Reply::Fails(String::new())
+            };
+            s = s.on(&["container", "exists", name], reply);
+        }
+        s
+    }
+
+    fn applied_machine() -> Machine {
+        let m = machine("proj.toml", GOOD);
+        plan(&m, &[]);
+        apply_by_hand(&m, |_| {});
+        m
+    }
+
+    #[test]
+    fn a_missing_container_is_a_restart_change_naming_it() {
+        let m = applied_machine();
+        let s = only(&[PROXY_NAME]);
+        let r = plan_with(&m, &s, &["--json"]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        let v = json(&r);
+        assert_eq!(kinds(&v), [k("restart", "container_missing")]);
+        assert_eq!(v["changes"][0]["at"], WS_NAME);
+        assert_eq!(v["nothing_to_change"], false);
+        assert!(env_dir(&m).join("plan.json").exists(), "the plan is saved");
+        // Asked after the preflight, proxy first.
+        let lines = s.lines();
+        let at = |l: &str| lines.iter().position(|c| c == l).unwrap();
+        assert!(at("podman info --format json") < at("podman container exists envctl-proj-proxy"));
+        assert!(
+            at("podman container exists envctl-proj-proxy")
+                < at("podman container exists envctl-proj-ws")
+        );
+
+        let v = json(&plan_with(&m, &only(&[WS_NAME]), &["--json"]));
+        assert_eq!(kinds(&v), [k("restart", "container_missing")]);
+        assert_eq!(v["changes"][0]["at"], PROXY_NAME);
+
+        let v = json(&plan_with(&m, &only(&[]), &["--json"]));
+        assert_eq!(
+            kinds(&v),
+            [
+                k("restart", "container_missing"),
+                k("restart", "container_missing")
+            ]
+        );
+        assert_eq!(v["changes"][0]["at"], PROXY_NAME);
+        assert_eq!(v["changes"][1]["at"], WS_NAME);
+    }
+
+    #[test]
+    fn a_missing_container_is_said_in_the_text() {
+        let m = applied_machine();
+        let r = plan_with(&m, &only(&[PROXY_NAME]), &[]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(r.out.contains("restart"), "{}", r.out);
+        assert!(r.out.contains(WS_NAME), "{}", r.out);
+        assert!(r.out.contains("missing"), "{}", r.out);
+    }
+
+    #[test]
+    fn containers_that_exist_change_nothing_and_a_first_plan_does_not_ask() {
+        let m = applied_machine();
+        let v = json(&plan_with(&m, &only(&[PROXY_NAME, WS_NAME]), &["--json"]));
+        assert_eq!(v["nothing_to_change"], true);
+
+        let m = machine("proj.toml", GOOD);
+        let s = Script::podman_ok();
+        let r = plan_with(&m, &s, &["--json"]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(
+            s.commands().iter().all(|c| c[0] != "container"),
+            "{:?}",
+            s.commands()
+        );
+    }
+
+    #[test]
+    fn podman_not_answering_about_a_container_refuses_the_plan() {
+        let m = applied_machine();
+        let r = plan_with(&m, &Script::podman_ok(), &[]);
+        assert_eq!(r.code, 1, "{}", r.out);
+        assert!(r.err.contains("container exists"), "{}", r.err);
+        assert!(!env_dir(&m).join("plan.json").exists());
     }
 
     // ---- refusals ----
@@ -1167,6 +1319,22 @@ mounts = [
     }
 
     #[test]
+    fn a_record_without_source_is_refused_by_plan() {
+        let m = machine("proj.toml", GOOD);
+        plan(&m, &[]);
+        apply_by_hand(&m, |_| {});
+        let p = env_dir(&m).join("applied.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("source");
+        std::fs::write(&p, v.to_string()).unwrap();
+        let r = plan(&m, &[]);
+        assert_eq!(r.code, 1, "{}", r.out);
+        assert!(r.err.contains("applied.json"), "{}", r.err);
+        assert!(r.err.contains("envctl plan proj"), "{}", r.err);
+        assert!(r.err.contains("envctl apply proj"), "{}", r.err);
+        assert!(!env_dir(&m).join("plan.json").exists());
+    }
+    #[test]
     fn a_record_of_another_name_or_schema_is_refused() {
         let m = machine("proj.toml", GOOD);
         plan(&m, &[]);
@@ -1206,7 +1374,7 @@ mounts = [
         let _held = crate::store::open(&m.home.join(".local/state/envctl"), "proj", uid).unwrap();
         let r = plan(&m, &[]);
         assert_eq!(r.code, 1);
-        assert!(r.err.contains("another plan or apply"), "{}", r.err);
+        assert!(r.err.contains("another envctl command is working on environment `proj`; try again when it finishes"), "{}", r.err);
         assert!(!env_dir(&m).join("plan.json").exists());
     }
 
@@ -1339,11 +1507,7 @@ mounts = [
         let v = json(&plan(&m, &["--json"]));
         assert_eq!(v["toolchains_ignored"], serde_json::json!(["node@22"]));
         // Not part of the desired environment.
-        assert!(
-            !std::fs::read_to_string(env_dir(&m).join("plan.json"))
-                .unwrap()
-                .contains("node")
-        );
+        assert!(!serde_json::to_string(&saved(&m)).unwrap().contains("node"));
     }
 
     #[test]

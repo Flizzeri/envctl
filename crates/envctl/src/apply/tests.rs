@@ -1,7 +1,7 @@
 //! `envctl apply` against a fake engine (`Script`) and a temporary home.
 
 use crate::commands::{self, ProjectClaude, WorkspaceInputs};
-use crate::desired::{Desired, KexName};
+use crate::desired::{Applied, Desired, KexName};
 use crate::sshentry::{render_ssh_config, ssh_entry};
 use crate::testutil::{
     Go, INFO, Machine, Ran, Reply, Script, WithKeygen, go, info_json, machine, sample,
@@ -9,7 +9,7 @@ use crate::testutil::{
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-const PODMAN: &str = "/usr/bin/podman";
+pub(crate) const PODMAN: &str = "/usr/bin/podman";
 const RELOAD: &str = r#"{"event":"reload","time_ms":1,"rules":2}"#;
 const RELOAD_FAILED: &str =
     r#"{"event":"reload_failed","time_ms":1,"error":"policy.toml: allow[1]: \"bad\""}"#;
@@ -17,7 +17,7 @@ const RELOAD_FAILED: &str =
 /// Every kind of change: a folder, a hidden folder, a redacted file, two
 /// volumes (one with its mount point in the folder) and a file mounted
 /// read-only inside the folder.
-fn full(allow: &str, mounts: &str, ssh: &str) -> String {
+pub(crate) fn full(allow: &str, mounts: &str, ssh: &str) -> String {
     format!(
         r#"
 envctl = 1
@@ -36,14 +36,14 @@ allow = [{allow}]
     )
 }
 
-const VOLUMES: &str = r#"{ at = "/work/node_modules", mode = "volume" },
+pub(crate) const VOLUMES: &str = r#"{ at = "/work/node_modules", mode = "volume" },
   { at = "/home/agent/.cache", mode = "volume" },"#;
 
-fn full_default() -> String {
+pub(crate) fn full_default() -> String {
     full(r#""registry.npmjs.org""#, VOLUMES, "")
 }
 
-fn fixture_with(toml: &str) -> Machine {
+pub(crate) fn fixture_with(toml: &str) -> Machine {
     let m = machine("proj.toml", toml);
     std::fs::write(m.home.join("code/.env"), "PORT=8080\nSECRET=hunter2\n").unwrap();
     std::fs::create_dir_all(m.home.join("cfg")).unwrap();
@@ -51,45 +51,57 @@ fn fixture_with(toml: &str) -> Machine {
     m
 }
 
-fn fixture() -> Machine {
+pub(crate) fn fixture() -> Machine {
     fixture_with(&full_default())
 }
 
-fn state_dir(m: &Machine) -> PathBuf {
+pub(crate) fn state_dir(m: &Machine) -> PathBuf {
     m.home.join(".local/state/envctl")
 }
 
-fn env_dir(m: &Machine) -> PathBuf {
+pub(crate) fn env_dir(m: &Machine) -> PathBuf {
     state_dir(m).join("proj")
 }
 
-fn set_env(m: &Machine, toml: &str) {
+pub(crate) fn set_env(m: &Machine, toml: &str) {
     let path = m.home.join(".config/envctl/environments/proj.toml");
     std::fs::write(path, toml).unwrap();
 }
 
-fn mode(p: &Path) -> u32 {
+pub(crate) fn mode(p: &Path) -> u32 {
     std::fs::metadata(p).unwrap().mode() & 0o7777
 }
 
-fn plan(m: &Machine) -> Ran {
-    let r = go(m, &Script::podman_ok(), &["plan", "proj"]);
+/// `plan`, with both containers there (they are only asked about once there
+/// is a record).
+pub(crate) fn plan(m: &Machine) -> Ran {
+    plan_on(m, &engine(&[PROXY, WS], &[]))
+}
+
+pub(crate) fn plan_on(m: &Machine, script: &Script) -> Ran {
+    let r = go(m, script, &["plan", "proj"]);
     assert_eq!(r.code, 0, "plan: {}", r.err);
     r
 }
 
 fn saved_plan(m: &Machine) -> Desired {
-    serde_json::from_slice(&std::fs::read(env_dir(m).join("plan.json")).unwrap()).unwrap()
+    let plan: Applied =
+        serde_json::from_slice(&std::fs::read(env_dir(m).join("plan.json")).unwrap()).unwrap();
+    plan.desired
 }
 
-fn record(m: &Machine) -> Desired {
+pub(crate) fn applied_record(m: &Machine) -> Applied {
     serde_json::from_slice(&std::fs::read(env_dir(m).join("applied.json")).unwrap()).unwrap()
 }
 
-const LABELS: &str = r#"{"envctl.env":"proj","envctl.managed":"1"}"#;
+pub(crate) fn record(m: &Machine) -> Desired {
+    applied_record(m).desired
+}
+
+pub(crate) const LABELS: &str = r#"{"envctl.env":"proj","envctl.managed":"1"}"#;
 
 /// What `podman <kind> inspect` says of one of ours.
-fn ours_json(kind: &str, running: bool) -> String {
+pub(crate) fn ours_json(kind: &str, running: bool) -> String {
     match kind {
         "network" => format!(r#"[{{"name":"n","labels":{LABELS}}}]"#),
         "volume" => format!(r#"[{{"Name":"n","Labels":{LABELS}}}]"#),
@@ -101,7 +113,7 @@ fn ours_json(kind: &str, running: bool) -> String {
 }
 
 /// What `podman <kind> inspect` says of something that is not ours.
-fn foreign_json(kind: &str) -> String {
+pub(crate) fn foreign_json(kind: &str) -> String {
     match kind {
         "network" => r#"[{"name":"n","labels":{}}]"#.into(),
         "volume" => r#"[{"Name":"n","Labels":null}]"#.into(),
@@ -112,7 +124,7 @@ fn foreign_json(kind: &str) -> String {
 
 /// A Podman 5 where only `existing` (kind, name) is there, and ours, the
 /// containers running. `extra` answers come first.
-fn engine(existing: &[(&str, &str)], extra: &[(&[&str], Reply)]) -> Script {
+pub(crate) fn engine(existing: &[(&str, &str)], extra: &[(&[&str], Reply)]) -> Script {
     let mut s = Script::new();
     for (prefix, reply) in extra {
         s = s.on(prefix, reply.clone());
@@ -136,11 +148,11 @@ fn engine(existing: &[(&str, &str)], extra: &[(&[&str], Reply)]) -> Script {
         .on::<&str>(&[], Reply::Says(String::new()))
 }
 
-const PROXY: (&str, &str) = ("container", "envctl-proj-proxy");
-const WS: (&str, &str) = ("container", "envctl-proj-ws");
+pub(crate) const PROXY: (&str, &str) = ("container", "envctl-proj-proxy");
+pub(crate) const WS: (&str, &str) = ("container", "envctl-proj-ws");
 
 /// Everything a first apply of `full_default` makes.
-const ALL: &[(&str, &str)] = &[
+pub(crate) const ALL: &[(&str, &str)] = &[
     ("network", "envctl-proj-int"),
     ("network", "envctl-proj-out"),
     ("volume", "envctl-proj-vol-1"),
@@ -152,17 +164,17 @@ const ALL: &[(&str, &str)] = &[
     WS,
 ];
 
-fn apply_args(m: &Machine, script: &Script, args: &[&str]) -> Ran {
+pub(crate) fn apply_args(m: &Machine, script: &Script, args: &[&str]) -> Ran {
     let keygen = WithKeygen(script);
     Go::new(m, &keygen).podman(PODMAN).run(args)
 }
 
-fn apply(m: &Machine, script: &Script) -> Ran {
+pub(crate) fn apply(m: &Machine, script: &Script) -> Ran {
     apply_args(m, script, &["apply", "proj", "--yes"])
 }
 
 /// A machine whose environment has been applied once.
-fn applied() -> Machine {
+pub(crate) fn applied() -> Machine {
     let m = fixture();
     plan(&m);
     let r = apply(&m, &engine(&[], &[]));
@@ -170,7 +182,7 @@ fn applied() -> Machine {
     m
 }
 
-fn read_only(line: &str) -> bool {
+pub(crate) fn read_only(line: &str) -> bool {
     let w: Vec<&str> = line.split(' ').collect();
     w[0] == "podman"
         && (matches!(w[1], "info" | "system" | "logs")
@@ -178,7 +190,7 @@ fn read_only(line: &str) -> bool {
             || matches!(w.get(2), Some(&("exists" | "inspect"))))
 }
 
-fn mutating(script: &Script) -> Vec<String> {
+pub(crate) fn mutating(script: &Script) -> Vec<String> {
     script
         .lines()
         .into_iter()
@@ -208,7 +220,7 @@ fn assert_untouched(m: &Machine, script: &Script) {
     assert!(d.join("plan.json").exists(), "the plan is kept");
 }
 
-fn count(script: &Script, prefix: &str) -> usize {
+pub(crate) fn count(script: &Script, prefix: &str) -> usize {
     script
         .lines()
         .iter()
@@ -216,7 +228,7 @@ fn count(script: &Script, prefix: &str) -> usize {
         .count()
 }
 
-fn position(lines: &[String], line: &str) -> usize {
+pub(crate) fn position(lines: &[String], line: &str) -> usize {
     lines
         .iter()
         .position(|l| l == line)
@@ -240,8 +252,8 @@ fn workspace_line(m: &Machine, desired: &Desired, volumes: &[(&str, u32)]) -> St
 }
 
 const NETS_LABELS: &str = "--label envctl.env=proj --label envctl.managed=1";
-const SOCKET_LINE: &str = "podman system connection list --format json";
-const INFO_LINE: &str = "podman info --format json";
+pub(crate) const SOCKET_LINE: &str = "podman system connection list --format json";
+pub(crate) const INFO_LINE: &str = "podman info --format json";
 
 #[test]
 fn a_first_apply_runs_exactly_these_commands_in_this_order() {
@@ -298,6 +310,18 @@ fn a_first_apply_runs_exactly_these_commands_in_this_order() {
     assert_eq!(script.lines(), expected);
 }
 
+#[test]
+fn the_record_keeps_the_exact_text_of_the_environment_file() {
+    let m = fixture_with(&format!("# a comment, kept\r\n{}\n\n", full_default()));
+    plan(&m);
+    let r = apply(&m, &engine(&[], &[]));
+    assert_eq!(r.code, 0, "{}", r.err);
+    let file = m.home.join(".config/envctl/environments/proj.toml");
+    assert_eq!(
+        applied_record(&m).source,
+        std::fs::read_to_string(file).unwrap()
+    );
+}
 #[test]
 fn a_first_apply_writes_its_files_with_their_modes_and_the_record() {
     let m = fixture();
@@ -402,7 +426,11 @@ fn the_ssh_config_holds_every_environment_sorted() {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(
         dir.join("applied.json"),
-        serde_json::to_vec(&other).unwrap(),
+        serde_json::to_vec(&Applied {
+            desired: other,
+            source: "x".into(),
+        })
+        .unwrap(),
     )
     .unwrap();
     let r = apply(&m, &engine(&[], &[]));
@@ -687,7 +715,13 @@ fn a_held_lock_refuses_without_asking_the_engine_anything() {
     let script = engine(&[], &[]);
     let r = apply(&m, &script);
     assert_eq!(r.code, 1);
-    assert!(r.err.contains("another envctl command holds"), "{}", r.err);
+    assert!(
+        r.err.contains(
+            "another envctl command is working on environment `proj`; try again when it finishes"
+        ),
+        "{}",
+        r.err
+    );
     assert_eq!(script.lines(), Vec::<String>::new());
     assert!(env_dir(&m).join("plan.json").exists());
 }
@@ -736,6 +770,9 @@ fn live_lines(extra: &[&str]) -> Vec<String> {
         INFO_LINE.to_owned(),
         "podman image exists localhost/envctl-egress-proxy:dev".into(),
         "podman image exists localhost/envctl-workspace:dev".into(),
+        // An applied environment: are its containers still there?
+        "podman container exists envctl-proj-proxy".into(),
+        "podman container exists envctl-proj-ws".into(),
     ];
     v.extend(extra.iter().map(|s| (*s).to_owned()));
     v
@@ -1028,8 +1065,8 @@ fn a_rebuild_is_a_restart_with_the_new_image() {
 #[test]
 fn a_stale_plan_with_nothing_to_change_is_deleted_and_nothing_is_done() {
     let m = applied();
-    let mut spent = record(&m);
-    spent.volumes = None;
+    let mut spent = applied_record(&m);
+    spent.desired.volumes = None;
     std::fs::write(
         env_dir(&m).join("plan.json"),
         serde_json::to_vec(&spent).unwrap(),
@@ -1446,6 +1483,67 @@ fn no_new_event_within_the_time_limit_fails() {
     assert!(r.err.contains("neither"), "{}", r.err);
 }
 
+// ---- a container removed by hand ----
+
+fn all_but(gone: (&str, &str)) -> Vec<(&'static str, &'static str)> {
+    ALL.iter().filter(|e| **e != gone).copied().collect()
+}
+
+#[test]
+fn a_workspace_removed_by_hand_is_made_again_and_everything_else_is_reused() {
+    let m = applied();
+    let before = applied_record(&m);
+    let there = all_but(WS);
+    let r = plan_on(&m, &engine(&there, &[]));
+    assert!(r.out.contains("envctl-proj-ws"), "{}", r.out);
+    assert!(env_dir(&m).join("plan.json").exists());
+
+    let script = engine(&there, &[]);
+    let r = apply(&m, &script);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(!r.out.contains("nothing to change"), "{}", r.out);
+    assert_eq!(count(&script, "podman run -d --name envctl-proj-ws"), 1);
+    assert_eq!(count(&script, "podman exec -d -u root envctl-proj-ws"), 1);
+    for never in [
+        "podman network create",
+        "podman volume create",
+        "podman secret create",
+        "podman secret rm",
+        "podman stop",
+        "podman rm",
+        "podman run -d --name envctl-proj-proxy",
+        "ssh-keygen",
+    ] {
+        assert_eq!(count(&script, never), 0, "{never}");
+    }
+    // The proxy, which was running, is told to reload the same list.
+    assert_eq!(count(&script, "podman kill --signal HUP"), 1);
+    assert!(!env_dir(&m).join("plan.json").exists());
+    // The mount points exist now, so the record no longer lists them.
+    let mut after = applied_record(&m);
+    assert!(after.desired.to_create.is_empty());
+    after
+        .desired
+        .to_create
+        .clone_from(&before.desired.to_create);
+    assert_eq!(after, before, "the record is what it was");
+}
+
+#[test]
+fn a_proxy_removed_by_hand_is_made_again_and_the_workspace_is_recreated() {
+    let m = applied();
+    let there = all_but(PROXY);
+    plan_on(&m, &engine(&there, &[]));
+    let script = engine(&there, &[]);
+    let r = apply(&m, &script);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(count(&script, "podman run -d --name envctl-proj-proxy"), 1);
+    assert_eq!(count(&script, "podman stop -t 10 envctl-proj-ws"), 1);
+    assert_eq!(count(&script, "podman run -d --name envctl-proj-ws"), 1);
+    assert_eq!(count(&script, "podman network create"), 0);
+    assert_eq!(count(&script, "podman volume create"), 0);
+}
+
 // ---- a mistyped name ----
 
 #[test]
@@ -1457,4 +1555,116 @@ fn a_mistyped_name_refuses_and_creates_nothing_in_the_state_folder() {
     assert!(r.err.contains("typo.toml"), "{}", r.err);
     assert!(!state_dir(&m).join("typo").exists());
     assert_eq!(script.lines(), Vec::<String>::new());
+}
+
+// ---- a file whose text changed but whose meaning did not ----
+
+const SENTENCE: &str =
+    "the environment file's text changed, but nothing it describes did; apply records the new text";
+
+fn plan_json(m: &Machine) -> serde_json::Value {
+    let r = go(m, &engine(&[PROXY, WS], &[]), &["plan", "proj", "--json"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    serde_json::from_str(&r.out).unwrap()
+}
+
+fn env_text(m: &Machine) -> String {
+    std::fs::read_to_string(m.home.join(".config/envctl/environments/proj.toml")).unwrap()
+}
+
+#[test]
+fn a_comment_only_edit_is_a_live_text_change_and_the_plan_is_saved() {
+    let m = applied();
+    let new = format!("{}# a comment\n", env_text(&m));
+    set_env(&m, &new);
+    let v = plan_json(&m);
+    assert_eq!(v["nothing_to_change"], false);
+    assert_eq!(v["changes"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["changes"][0]["cost"], "live");
+    assert_eq!(v["changes"][0]["kind"], "file_text_changed");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(env_dir(&m).join("plan.json")).unwrap()).unwrap();
+    assert_eq!(saved["source"], new.as_str());
+    let r = plan(&m);
+    assert!(r.out.contains(SENTENCE), "{}", r.out);
+}
+
+#[test]
+fn with_no_text_change_plan_still_says_nothing_to_change() {
+    let m = applied();
+    let v = plan_json(&m);
+    assert_eq!(v["nothing_to_change"], true);
+    assert_eq!(v["changes"], serde_json::json!([]));
+    assert!(!env_dir(&m).join("plan.json").exists());
+}
+
+#[test]
+fn applying_a_text_change_rewrites_only_the_record() {
+    let m = applied();
+    let new = format!("{}# a comment\n", env_text(&m));
+    set_env(&m, &new);
+    plan(&m);
+    let ssh_config = std::fs::read(state_dir(&m).join("ssh_config")).unwrap();
+    let policy = std::fs::read(env_dir(&m).join("egress/policy.toml")).unwrap();
+    let before = applied_record(&m);
+    let script = engine(ALL, &[]);
+    let r = apply(&m, &script);
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert_eq!(mutating(&script), Vec::<String>::new());
+    assert_eq!(count(&script, "podman kill"), 0);
+    assert_eq!(
+        std::fs::read(state_dir(&m).join("ssh_config")).unwrap(),
+        ssh_config
+    );
+    assert_eq!(
+        std::fs::read(env_dir(&m).join("egress/policy.toml")).unwrap(),
+        policy
+    );
+    let after = applied_record(&m);
+    assert_eq!(after.source, new);
+    // The mount points exist now, so the record no longer lists them.
+    let mut after = after;
+    after
+        .desired
+        .to_create
+        .clone_from(&before.desired.to_create);
+    assert_eq!(after.desired, before.desired);
+    assert!(!env_dir(&m).join("plan.json").exists());
+    // And status agrees.
+    let s = go(
+        &m,
+        &Script::new().on(&["ps"], Reply::Says("[]".into())),
+        &["status", "proj", "--json"],
+    );
+    let v: serde_json::Value = serde_json::from_str(&s.out).unwrap();
+    assert_eq!(v["environments"][0]["file"], "unchanged");
+}
+
+#[test]
+fn a_file_edited_again_between_plan_and_apply_is_refused() {
+    let m = applied();
+    let text = env_text(&m);
+    set_env(&m, &format!("{text}# one\n"));
+    plan(&m);
+    set_env(&m, &format!("{text}# two\n"));
+    let script = engine(ALL, &[]);
+    let r = apply(&m, &script);
+    assert_eq!(r.code, 1, "{}", r.out);
+    assert!(r.err.contains("text"), "{}", r.err);
+    assert!(r.err.contains("envctl plan proj"), "{}", r.err);
+    assert_eq!(mutating(&script), Vec::<String>::new());
+    assert_eq!(applied_record(&m).source, text);
+    assert!(env_dir(&m).join("plan.json").exists());
+}
+
+#[test]
+fn a_text_change_asks_the_question_like_any_other() {
+    let m = applied();
+    set_env(&m, &format!("{}# a comment\n", env_text(&m)));
+    plan(&m);
+    let script = engine(ALL, &[]);
+    let r = apply_args(&m, &script, &["apply", "proj"]);
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("--yes"), "{}", r.err);
+    assert_eq!(mutating(&script), Vec::<String>::new());
 }

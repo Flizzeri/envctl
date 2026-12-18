@@ -429,6 +429,14 @@ pub fn sample() -> Desired {
     }
 }
 
+/// The record of what was applied for [`sample`], with this file text.
+pub fn sample_applied() -> Applied {
+    Applied {
+        desired: sample(),
+        source: "envctl = 1\nname = \"proj\"\n".into(),
+    }
+}
+
 /// Root reads a mode-000 file anyway, so tests that rely on a permission
 /// denial cannot hold. Prints why and returns true when the test must stop.
 pub fn skip_as_root(test: &str) -> bool {

@@ -29,6 +29,49 @@ pub struct Desired {
     pub volumes: Option<BTreeMap<String, u32>>,
 }
 
+/// What `applied.json` holds: what was applied, and the exact text of the
+/// environment file it was worked out from, so `status` can tell by content
+/// whether the file has changed since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    pub desired: Desired,
+    pub source: String,
+}
+
+#[derive(Serialize)]
+struct AppliedOut<'a> {
+    #[serde(flatten)]
+    desired: &'a Desired,
+    source: &'a str,
+}
+
+impl Serialize for Applied {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        AppliedOut {
+            desired: &self.desired,
+            source: &self.source,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Applied {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let serde_json::Value::Object(mut map) = serde_json::Value::deserialize(d)? else {
+            return Err(D::Error::custom("not a JSON object"));
+        };
+        let source = match map.remove("source") {
+            Some(serde_json::Value::String(s)) => s,
+            Some(_) => return Err(D::Error::custom("`source` is not text")),
+            None => return Err(D::Error::custom("missing field `source`")),
+        };
+        let desired =
+            serde_json::from_value(serde_json::Value::Object(map)).map_err(D::Error::custom)?;
+        Ok(Self { desired, source })
+    }
+}
+
 /// Plan refuses Docker, so a desired environment can only be Podman's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -290,6 +333,36 @@ mod tests {
         assert_eq!(v["ssh"]["alias"], "envctl-proj");
     }
 
+    #[test]
+    fn an_applied_record_is_the_desired_environment_plus_the_files_text() {
+        let a = crate::testutil::sample_applied();
+        let v = serde_json::to_value(&a).unwrap();
+        assert_eq!(v["source"], a.source.as_str());
+        assert_eq!(v["name"], "proj");
+        assert_eq!(v["schema"], 1);
+        assert_eq!(v["workspace"]["image"], "localhost/envctl-workspace:dev");
+        assert_eq!(serde_json::from_value::<Applied>(v).unwrap(), a);
+        // A plan is not a record, and has no `source`.
+        let plan = serde_json::to_value(sample()).unwrap();
+        assert!(plan.get("source").is_none());
+    }
+
+    #[test]
+    fn a_record_without_source_or_with_an_unknown_field_is_refused() {
+        let good = serde_json::to_value(crate::testutil::sample_applied()).unwrap();
+        let mut v = good.clone();
+        v.as_object_mut().unwrap().remove("source");
+        let e = serde_json::from_value::<Applied>(v)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("source"), "{e}");
+        let mut v = good.clone();
+        v["source"] = 7.into();
+        assert!(serde_json::from_value::<Applied>(v).is_err());
+        let mut v = good;
+        v["extra"] = 1.into();
+        assert!(serde_json::from_value::<Applied>(v).is_err());
+    }
     #[test]
     fn a_plan_leaves_the_volume_numbers_out_and_a_record_keeps_them() {
         let d = sample();

@@ -48,7 +48,9 @@ pub fn run(cli: &Cli, ctx: &Context<'_>, out: &mut dyn Write, err: &mut dyn Writ
         Command::Validate(args) => validate(args, ctx, out, err),
         Command::Plan(args) => crate::plan::run(args, ctx, out, err),
         Command::Apply(args) => crate::apply::run(args, ctx, out, err),
-        other => writeln!(err, "envctl {}: not implemented yet", other.name()).map(|()| 1),
+        Command::Up(args) => crate::lifecycle::up(args, ctx, out, err),
+        Command::Down(args) => crate::lifecycle::down(args, ctx, out, err),
+        Command::Status(args) => crate::status::run(args, ctx, out, err),
     };
     // If the output itself cannot be written (a closed pipe), there is
     // nothing more to say, and the command did not succeed.
@@ -85,6 +87,8 @@ pub(crate) struct Checked {
     /// On macOS with Podman: the machine, or why it could not be read.
     /// `None` everywhere else.
     pub machine: Option<Result<Machine, EngineError>>,
+    /// The exact text of the environment file these were worked out from.
+    pub source: String,
 }
 
 /// Both stages, on this machine, for what the user typed: a name or a
@@ -153,6 +157,7 @@ pub(crate) fn check_target(
         validated,
         dirs,
         machine,
+        source: file.text,
     })
 }
 
@@ -370,18 +375,6 @@ mod tests {
         assert_eq!(run(&cli, &ctx, &mut out, &mut err), 1);
         assert!(String::from_utf8(err).unwrap().contains("HOME"));
         drop(m);
-    }
-
-    #[test]
-    fn the_other_commands_are_not_implemented_yet() {
-        let m = machine("proj.toml", GOOD);
-        for args in [&["up", "proj"][..], &["down", "proj"], &["status"]] {
-            let r = go(&m, &NO_ENGINE, args);
-            assert_eq!(r.code, 1, "{args:?}");
-            assert!(r.err.contains("not implemented yet"), "{args:?}: {}", r.err);
-            assert!(r.err.contains(args[0]), "{args:?}: {}", r.err);
-            assert_eq!(r.out, "");
-        }
     }
 
     #[test]

@@ -8,12 +8,13 @@
 
 use crate::cli::ApplyArgs;
 use crate::commands::{self, Kind, WorkspaceInputs};
-use crate::desired::{AccessName, DMount, Desired, KindName};
+use crate::desired::{AccessName, Applied, DMount, Desired, KindName};
 use crate::diff::{self, Cost};
 use crate::dirs::Dirs;
-use crate::engine::{ASK_LIMIT, Output, RunError, ask_podman};
+use crate::engine::{ASK_LIMIT, Output, ask_podman};
 use crate::envfile::{EnvFile, Target};
-use crate::guard::{Presence, check_ours};
+use crate::exec::{self, Failure, POLL, RUN_LIMIT, STOP_GRACE, STOP_LIMIT, StepError};
+use crate::guard::{Presence, check_ours, missing_containers};
 use crate::hostwrite::{self, HostError};
 use crate::names;
 use crate::plan::{Computed, PlanReport, change_line, compute, parse_name};
@@ -29,20 +30,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// How long a command that changes something gets.
-const RUN_LIMIT: Duration = Duration::from_secs(120);
-/// How long `podman stop` gets: ten seconds of grace, and then some.
-const STOP_LIMIT: Duration = Duration::from_secs(60);
-/// The grace `podman stop` gives the workspace, in seconds.
-const STOP_GRACE: u32 = 10;
 /// How long `ssh-keygen` gets.
 const KEYGEN_LIMIT: Duration = Duration::from_secs(30);
-/// How often the proxy's log and the runner's socket are looked at.
-const POLL: Duration = Duration::from_millis(200);
 /// How long the proxy gets to say it reloaded its list.
 const RELOAD_WAIT: Duration = Duration::from_secs(5);
-/// How long the runner gets to open its socket.
-const RUNNER_WAIT: Duration = Duration::from_secs(10);
 
 /// `envctl apply <name>`: the exit code, or the failure to write the output.
 pub fn run(
@@ -91,82 +82,6 @@ fn refuse(path: &str, message: impl std::fmt::Display) -> Stop {
     Stop::Refused(vec![ErrorItem::refused(path, message)])
 }
 
-/// A failed step: the command, if there was one, and why.
-#[derive(Debug)]
-struct StepError {
-    command: Option<String>,
-    reason: String,
-}
-
-impl StepError {
-    fn new(reason: impl std::fmt::Display) -> Self {
-        Self {
-            command: None,
-            reason: reason.to_string(),
-        }
-    }
-}
-
-impl From<HostError> for StepError {
-    fn from(e: HostError) -> Self {
-        Self::new(e)
-    }
-}
-
-impl From<crate::engine::EngineError> for StepError {
-    fn from(e: crate::engine::EngineError) -> Self {
-        Self::new(e)
-    }
-}
-
-impl From<store::StoreError> for StepError {
-    fn from(e: store::StoreError) -> Self {
-        Self::new(e)
-    }
-}
-
-/// What a run did, what failed and what was left.
-struct Failure {
-    name: String,
-    done: Vec<String>,
-    failed: (&'static str, StepError),
-    not_done: Vec<&'static str>,
-}
-
-impl Failure {
-    fn write(&self, err: &mut dyn Write) -> io::Result<()> {
-        writeln!(err, "envctl apply: `{}` was not fully applied", self.name)?;
-        writeln!(err, "done:")?;
-        if self.done.is_empty() {
-            writeln!(err, "  (nothing)")?;
-        }
-        for line in &self.done {
-            writeln!(err, "  - {line}")?;
-        }
-        let (step, e) = &self.failed;
-        writeln!(err, "failed:")?;
-        writeln!(err, "  - {step}")?;
-        if let Some(command) = &e.command {
-            writeln!(err, "    command: {command}")?;
-        }
-        for (i, line) in e.reason.lines().enumerate() {
-            writeln!(err, "    {}{line}", if i == 0 { "why: " } else { "     " })?;
-        }
-        writeln!(err, "not done:")?;
-        if self.not_done.is_empty() {
-            writeln!(err, "  (nothing)")?;
-        }
-        for step in &self.not_done {
-            writeln!(err, "  - {step}")?;
-        }
-        writeln!(
-            err,
-            "No record was written and the saved plan is kept. Every step is safe to repeat: fix the cause and run `envctl apply {}` again, or `envctl plan {}` first if it says the plan changed.",
-            self.name, self.name
-        )
-    }
-}
-
 // ---- the checks ----
 
 /// How the saved plan differs from the one worked out now: one line each,
@@ -207,6 +122,11 @@ fn differences(saved: &Desired, now: &Desired) -> Vec<String> {
         lines.push("the environment's name, engine or schema differs".into());
     }
     lines
+}
+
+/// The line for an environment file that is not the text `plan` saw.
+fn text_line(saved: &str, now: &str) -> Option<String> {
+    (saved != now).then(|| "the environment file's text changed since `plan` read it".to_owned())
 }
 
 fn mismatch(name: &str, lines: &[String]) -> String {
@@ -318,6 +238,8 @@ fn inside_a_writable_mount(desired: &Desired) -> bool {
 enum Flow {
     /// A first apply, a restart or a rebuild: the workspace is recreated.
     Full,
+    /// Only the environment file's text changed: only the record is rewritten.
+    TextOnly,
     /// Only the allow-list and the SSH entry changed.
     Live,
 }
@@ -389,13 +311,18 @@ fn steps(flow: Flow, allow_changed: bool, second_check: bool) -> Vec<Step> {
                 Step::StartRunner,
             ]);
         }
+        Flow::TextOnly => {}
         Flow::Live => {
             if allow_changed {
                 all.push(Step::ReloadPolicy);
             }
         }
     }
-    all.extend([Step::WriteRecord, Step::WriteSshConfig, Step::DeletePlan]);
+    all.push(Step::WriteRecord);
+    if flow != Flow::TextOnly {
+        all.push(Step::WriteSshConfig);
+    }
+    all.push(Step::DeletePlan);
     all
 }
 
@@ -407,12 +334,16 @@ struct Apply<'a, 'b> {
     store: Locked,
     podman: PathBuf,
     saved: Desired,
+    /// The environment file's text the saved plan saw.
+    saved_text: String,
     /// The plan as last worked out: the saved one, unless a second check
     /// found fewer mount points to make.
     current: Desired,
     numbering: Numbering,
     found: Inventory,
     sources: Sources,
+    /// The environment file's text, as the last check read it.
+    env_text: String,
     claude: BTreeMap<String, commands::ProjectClaude>,
     /// What to tell the user besides the steps.
     notes: Vec<String>,
@@ -435,7 +366,7 @@ fn apply(
     // 1. The lock, for the whole run.
     let store = store::open(&dirs.state, n, ctx.uid).map_err(|e| refuse("state", e))?;
     // 2. The saved plan.
-    let saved = store
+    let saved_plan = store
         .read_plan(n)
         .map_err(|e| refuse("plan.json", e))?
         .ok_or_else(|| {
@@ -448,7 +379,10 @@ fn apply(
         })?;
     // 3 and 4. The plan, worked out again, and compared.
     let computed = compute(&name, ctx).map_err(Stop::Refused)?;
-    let lines = differences(&saved, &computed.desired);
+    let saved = saved_plan.desired;
+    let saved_text = saved_plan.source;
+    let mut lines = differences(&saved, &computed.desired);
+    lines.extend(text_line(&saved_text, &computed.checked.source));
     if !lines.is_empty() {
         return Err(refuse("plan.json", mismatch(n, &lines)));
     }
@@ -480,7 +414,13 @@ fn apply(
         })?
         .to_path_buf();
 
-    let report = computed.report(applied.as_ref());
+    let mut report = computed.report(applied.as_ref().map(|a| &a.desired));
+    // A container removed by hand since `plan` is part of what is applied.
+    if applied.is_some() {
+        let missing = missing_containers(ctx.runner, n).map_err(|e| refuse("podman", e))?;
+        report.add_missing_containers(&missing);
+        report.add_text_change(applied.as_ref(), &computed.checked.source);
+    }
     if report.changes.is_empty() {
         store.delete_plan().map_err(|e| refuse("plan.json", e))?;
         writeln!(
@@ -489,7 +429,10 @@ fn apply(
         )?;
         return Ok(());
     }
-    let flow = if applied.is_none()
+    let text_only = report.changes.iter().all(|c| c.kind == "file_text_changed");
+    let flow = if text_only {
+        Flow::TextOnly
+    } else if applied.is_none()
         || report
             .changes
             .iter()
@@ -505,7 +448,7 @@ fn apply(
     // is not is refused, and all of it before the question.
     let previous = applied
         .as_ref()
-        .and_then(|a| a.volumes.clone())
+        .and_then(|a| a.desired.volumes.clone())
         .unwrap_or_default();
     let wanted: Vec<String> = computed
         .desired
@@ -520,6 +463,7 @@ fn apply(
     let numbering = assign_volumes(&previous, &wanted);
     let items = match flow {
         Flow::Full => resource_list(n, &numbering),
+        Flow::TextOnly => vec![],
         Flow::Live if allow_changed => vec![(Kind::Container, names::proxy(n))],
         Flow::Live => vec![],
     };
@@ -533,6 +477,7 @@ fn apply(
 
     let second_check = inside_a_writable_mount(&computed.desired);
     let plan = steps(flow, allow_changed, second_check);
+    let env_text = computed.checked.source.clone();
     let Computed { desired, .. } = computed;
     let mut run = Apply {
         ctx,
@@ -541,10 +486,12 @@ fn apply(
         store,
         podman,
         saved,
+        saved_text,
         current: desired,
         numbering,
         found,
         sources: Sources::default(),
+        env_text,
         claude: BTreeMap::new(),
         notes: Vec::new(),
     };
@@ -629,11 +576,17 @@ impl Apply<'_, '_> {
                 Ok(detail) if detail.is_empty() => done.push(step.describe().to_owned()),
                 Ok(detail) => done.push(format!("{}: {detail}", step.describe())),
                 Err(e) => {
+                    let n = self.env();
                     return Err(Stop::Failed(Box::new(Failure {
-                        name: self.env().to_owned(),
+                        heading: format!("envctl apply: `{n}` was not fully applied"),
+                        done_label: "done",
                         done,
                         failed: (step.describe(), e),
+                        not_done_label: "not done",
                         not_done: plan[i + 1..].iter().map(|s| s.describe()).collect(),
+                        advice: format!(
+                            "No record was written and the saved plan is kept. Every step is safe to repeat: fix the cause and run `envctl apply {n}` again, or `envctl plan {n}` first if it says the plan changed."
+                        ),
                     })));
                 }
             }
@@ -744,7 +697,7 @@ impl Apply<'_, '_> {
     /// Run `podman` with `args`; a command that fails or does not finish is
     /// the step's failure, with the command line and what Podman said.
     fn podman(&self, args: &[String], limit: Duration) -> Result<Output, StepError> {
-        self.run_program("podman", args, limit)
+        exec::podman(self.ctx, args, limit)
     }
 
     fn run_program(
@@ -753,26 +706,7 @@ impl Apply<'_, '_> {
         args: &[String],
         limit: Duration,
     ) -> Result<Output, StepError> {
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let command = format!("{program} {}", shown(args));
-        let failed = |reason: String| StepError {
-            command: Some(command.clone()),
-            reason,
-        };
-        match self.ctx.runner.run(program, &refs, limit) {
-            Ok(out) if out.success => Ok(out),
-            Ok(out) => {
-                let said = String::from_utf8_lossy(&out.stderr);
-                let said = said.trim();
-                Err(failed(if said.is_empty() {
-                    format!("{program} exited with an error and said nothing")
-                } else {
-                    format!("{program} said: {said}")
-                }))
-            }
-            Err(RunError::TimedOut) => Err(failed("the command did not finish in time".into())),
-            Err(e) => Err(failed(e.to_string())),
-        }
+        exec::run_program(self.ctx, program, args, limit)
     }
 
     /// 1. Stop and remove the workspace, and with it both secrets.
@@ -811,13 +745,15 @@ impl Apply<'_, '_> {
                 all.join("; ")
             ))
         })?;
-        let lines = differences(&self.saved, &now.desired);
+        let mut lines = differences(&self.saved, &now.desired);
+        lines.extend(text_line(&self.saved_text, &now.checked.source));
         if !lines.is_empty() {
             return Err(StepError::new(format!(
                 "{stopped}, and what was approved no longer holds: a path changed since the first check, and nothing is started on it. What differs:\n  {}\n{again}",
                 lines.join("\n  ")
             )));
         }
+        self.env_text = now.checked.source.clone();
         self.current = now.desired;
         Ok(String::new())
     }
@@ -956,33 +892,8 @@ impl Apply<'_, '_> {
 
     /// 12. The runner, and its socket.
     fn start_runner(&mut self) -> Result<String, StepError> {
-        let env = self.env().to_owned();
-        self.podman(&commands::exec_runner(&env), RUN_LIMIT)?;
-        let clock = self.ctx.clock;
-        let deadline = clock.now() + RUNNER_WAIT;
-        let test = commands::runner_socket_test(&env);
-        let refs: Vec<&str> = test.iter().map(String::as_str).collect();
-        loop {
-            if self
-                .ctx
-                .runner
-                .run("podman", &refs, ASK_LIMIT)
-                .is_ok_and(|o| o.success)
-            {
-                return Ok(String::new());
-            }
-            if clock.now() >= deadline {
-                return Err(StepError {
-                    command: Some(format!("podman {}", test.join(" "))),
-                    reason: format!(
-                        "the runner's socket `{}` did not appear within {} seconds of starting it",
-                        names::RUNNER_SOCKET,
-                        RUNNER_WAIT.as_secs()
-                    ),
-                });
-            }
-            clock.sleep(POLL);
-        }
+        exec::start_runner(self.ctx, self.env())?;
+        Ok(String::new())
     }
 
     /// Live: rewrite the file, and tell the proxy if it is running.
@@ -1047,10 +958,14 @@ impl Apply<'_, '_> {
     /// The record: the saved plan, with the volume numbers.
     fn write_record(&mut self) -> Result<String, StepError> {
         let mut record = self.saved.clone();
+        let source = self.env_text.clone();
         let mut volumes = self.numbering.assigned.clone();
         volumes.extend(self.numbering.kept_unused.clone());
         record.volumes = Some(volumes);
-        self.store.write_applied(&record)?;
+        self.store.write_applied(&Applied {
+            desired: record,
+            source,
+        })?;
         for (at, n) in &self.numbering.kept_unused {
             self.notes.push(format!(
                 "The volume `{}` for `{at}` is no longer used and is kept.",
@@ -1097,15 +1012,6 @@ fn exists(path: &Path) -> Result<bool, StepError> {
     }
 }
 
-/// An argument list for a message: an empty argument as `''`.
-fn shown(args: &[String]) -> String {
-    let parts: Vec<&str> = args
-        .iter()
-        .map(|a| if a.is_empty() { "''" } else { a.as_str() })
-        .collect();
-    parts.join(" ")
-}
-
 /// What the proxy said about a reload.
 enum Reload {
     Done,
@@ -1133,4 +1039,4 @@ fn reload_events(log: &str) -> Vec<Reload> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

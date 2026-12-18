@@ -327,6 +327,18 @@ pub fn ps(env: &str) -> Vec<String> {
     ]
 }
 
+/// Every container envctl made, for any environment.
+pub fn ps_all() -> Vec<String> {
+    vec![
+        "ps".into(),
+        "-a".into(),
+        "--filter".into(),
+        format!("label={}", names::LABEL_MANAGED),
+        "--format".into(),
+        "json".into(),
+    ]
+}
+
 impl Kind {
     /// The word `podman` uses for it, which is also what is shown.
     pub fn word(self) -> &'static str {
@@ -687,6 +699,21 @@ mod tests {
                 "-a",
                 "--filter",
                 "label=envctl.env=p",
+                "--format",
+                "json"
+            ])
+        );
+    }
+
+    #[test]
+    fn every_container_envctl_made_is_listed_by_the_managed_label() {
+        assert_eq!(
+            ps_all(),
+            v(&[
+                "ps",
+                "-a",
+                "--filter",
+                "label=envctl.managed=1",
                 "--format",
                 "json"
             ])

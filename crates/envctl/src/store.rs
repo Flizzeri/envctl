@@ -2,7 +2,7 @@
 //! what was applied (`applied.json`) and the saved plan (`plan.json`).
 //! See "Where envctl keeps its files" and `envctl plan` in `docs/cli.md`.
 
-use crate::desired::{Desired, SCHEMA};
+use crate::desired::{Applied, Desired, SCHEMA};
 use crate::dirs::{FolderError, check_folder};
 use crate::hostwrite::{HostError, write_atomic};
 use envctl_config::Name;
@@ -18,10 +18,9 @@ pub enum StoreError {
     #[error("{0}")]
     Folder(#[from] FolderError),
     #[error(
-        "another envctl command holds the lock `{}`; refused, because another plan or apply is running for this environment",
-        path.display()
+        "another envctl command is working on environment `{name}`; try again when it finishes"
     )]
-    Busy { path: PathBuf },
+    Busy { name: String, path: PathBuf },
     #[error("`{}` {reason}; refused, because envctl does not guess what was applied", path.display())]
     BadRecord { path: PathBuf, reason: String },
     #[error("{0}")]
@@ -66,7 +65,10 @@ pub fn open(state: &Path, name: &str, uid: u32) -> Result<Locked, StoreError> {
         .map_err(io("open", &lock_path))?;
     match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(Locked { dir, _lock: lock }),
-        Err(Errno::WOULDBLOCK) => Err(StoreError::Busy { path: lock_path }),
+        Err(Errno::WOULDBLOCK) => Err(StoreError::Busy {
+            name: name.to_owned(),
+            path: lock_path,
+        }),
         Err(e) => Err(StoreError::Io {
             action: "lock",
             path: lock_path,
@@ -115,11 +117,37 @@ pub fn applied_records(state: &Path, uid: u32) -> Result<Vec<Desired>, StoreErro
                 ),
             });
         }
-        if let Some(record) = read_record(&file, &name)? {
-            records.push(record);
+        if let Some(record) = read_record::<Applied>(&file, &name, |a| &a.desired, true)? {
+            records.push(record.desired);
         }
     }
     Ok(records)
+}
+
+/// The record of `name`, read without the lock, for a command that only
+/// looks (`status`): `None` when there is none. The folder is held to the
+/// same rule as for [`applied_records`], because a record decides what
+/// `status` tells.
+pub fn read_applied_at(state: &Path, name: &str, uid: u32) -> Result<Option<Applied>, StoreError> {
+    let dir = state.join(name);
+    let file = dir.join("applied.json");
+    match std::fs::symlink_metadata(&file) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io("inspect", &file)(e)),
+    }
+    check_folder(&dir, "environment's state folder", uid)?;
+    read_record(&file, name, |a: &Applied| &a.desired, true)
+}
+
+/// Whether `name` has a saved plan waiting, without the lock.
+pub fn plan_waiting(state: &Path, name: &str) -> Result<bool, StoreError> {
+    let file = state.join(name).join("plan.json");
+    match std::fs::symlink_metadata(&file) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io("inspect", &file)(e)),
+    }
 }
 
 fn io<'a>(action: &'static str, path: &'a Path) -> impl FnOnce(std::io::Error) -> StoreError + 'a {
@@ -135,7 +163,12 @@ const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The record or plan in `path`, which must be a regular file of this
 /// schema, for the environment `name`. `None` when there is no file.
-fn read_record(path: &Path, name: &str) -> Result<Option<Desired>, StoreError> {
+fn read_record<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    name: &str,
+    desired_of: fn(&T) -> &Desired,
+    needs_source: bool,
+) -> Result<Option<T>, StoreError> {
     let bad = |reason: String| StoreError::BadRecord {
         path: path.to_path_buf(),
         reason,
@@ -164,12 +197,17 @@ fn read_record(path: &Path, name: &str) -> Result<Option<Desired>, StoreError> {
         }
         None => return Err(bad("has no `schema` number".into())),
     }
-    let record: Desired =
+    if needs_source && value.get("source").is_none() {
+        return Err(bad(format!(
+            "has no `source` (the text of the environment file), because an older envctl wrote it; run `envctl plan {name}` and `envctl apply {name}` again"
+        )));
+    }
+    let record: T =
         serde_json::from_value(value).map_err(|e| bad(format!("is not a valid record ({e})")))?;
-    if record.name != name {
+    if desired_of(&record).name != name {
         return Err(bad(format!(
             "records the environment `{}`, not `{name}`",
-            record.name
+            desired_of(&record).name
         )));
     }
     Ok(Some(record))
@@ -182,27 +220,32 @@ impl Locked {
 
     /// The record of what was applied, if there is one. It must be a
     /// regular file of this schema and this environment.
-    pub fn read_applied(&self, name: &str) -> Result<Option<Desired>, StoreError> {
-        read_record(&self.dir.join("applied.json"), name)
+    pub fn read_applied(&self, name: &str) -> Result<Option<Applied>, StoreError> {
+        read_record(
+            &self.dir.join("applied.json"),
+            name,
+            |a: &Applied| &a.desired,
+            true,
+        )
     }
 
     /// The saved plan, if there is one: a regular file of this schema and
     /// this environment, as a record is.
-    pub fn read_plan(&self, name: &str) -> Result<Option<Desired>, StoreError> {
-        read_record(&self.plan_path(), name)
+    pub fn read_plan(&self, name: &str) -> Result<Option<Applied>, StoreError> {
+        read_record(&self.plan_path(), name, |p: &Applied| &p.desired, true)
     }
 
     /// Write `plan.json` atomically, mode 0600, and return its path.
-    pub fn save_plan(&self, desired: &Desired) -> Result<PathBuf, StoreError> {
-        self.write_json("plan.json", desired)
+    pub fn save_plan(&self, plan: &Applied) -> Result<PathBuf, StoreError> {
+        self.write_json("plan.json", plan)
     }
 
     /// Write `applied.json` atomically, mode 0600, and return its path.
-    pub fn write_applied(&self, record: &Desired) -> Result<PathBuf, StoreError> {
+    pub fn write_applied(&self, record: &Applied) -> Result<PathBuf, StoreError> {
         self.write_json("applied.json", record)
     }
 
-    fn write_json(&self, file: &str, value: &Desired) -> Result<PathBuf, StoreError> {
+    fn write_json(&self, file: &str, value: &impl serde::Serialize) -> Result<PathBuf, StoreError> {
         let path = self.dir.join(file);
         let mut text = serde_json::to_vec_pretty(value).map_err(|e| StoreError::Io {
             action: "serialize",
@@ -228,7 +271,7 @@ impl Locked {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::sample;
+    use crate::testutil::{sample, sample_applied};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     fn uid() -> u32 {
@@ -241,6 +284,13 @@ mod tests {
 
     fn set_mode(p: &Path, m: u32) {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    }
+
+    fn applied_of(desired: Desired) -> Applied {
+        Applied {
+            desired,
+            source: "envctl = 1\n".into(),
+        }
     }
 
     fn state() -> (tempfile::TempDir, PathBuf) {
@@ -285,7 +335,7 @@ mod tests {
         let first = open(&state, "proj", uid()).unwrap();
         let e = open(&state, "proj", uid()).unwrap_err();
         assert!(matches!(e, StoreError::Busy { .. }), "{e}");
-        assert!(e.to_string().contains("another plan or apply"), "{e}");
+        assert!(e.to_string().contains("another envctl command is working on environment `proj`; try again when it finishes"), "{e}");
         // Another environment has its own lock.
         open(&state, "other", uid()).unwrap();
         drop(first);
@@ -296,16 +346,16 @@ mod tests {
     fn save_plan_writes_atomically_with_mode_0600_and_round_trips() {
         let (_t, state) = state();
         let l = open(&state, "proj", uid()).unwrap();
-        let path = l.save_plan(&sample()).unwrap();
+        let path = l.save_plan(&sample_applied()).unwrap();
         assert_eq!(path, state.join("proj/plan.json"));
         assert_eq!(mode_of(&path), 0o600);
-        let back: Desired = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(back, sample());
+        let back: Applied = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(back, sample_applied());
         // Overwrites, and leaves no temporary file behind.
-        let mut other = sample();
-        other.proxy.allow.clear();
+        let mut other = sample_applied();
+        other.desired.proxy.allow.clear();
         l.save_plan(&other).unwrap();
-        let back: Desired = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let back: Applied = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(back, other);
         let names: Vec<_> = std::fs::read_dir(state.join("proj"))
             .unwrap()
@@ -322,7 +372,7 @@ mod tests {
         let (_t, state) = state();
         let l = open(&state, "proj", uid()).unwrap();
         assert!(!l.delete_plan().unwrap());
-        l.save_plan(&sample()).unwrap();
+        l.save_plan(&sample_applied()).unwrap();
         assert!(l.delete_plan().unwrap());
         assert!(!l.plan_path().exists());
     }
@@ -339,9 +389,9 @@ mod tests {
         let (_t, state) = state();
         let l = open(&state, "proj", uid()).unwrap();
         assert_eq!(l.read_applied("proj").unwrap(), None);
-        let text = serde_json::to_string(&sample()).unwrap();
+        let text = serde_json::to_string(&sample_applied()).unwrap();
         std::fs::write(state.join("proj/applied.json"), text).unwrap();
-        assert_eq!(l.read_applied("proj").unwrap(), Some(sample()));
+        assert_eq!(l.read_applied("proj").unwrap(), Some(sample_applied()));
     }
 
     #[test]
@@ -355,23 +405,61 @@ mod tests {
     }
 
     #[test]
+    fn a_record_without_source_is_refused_and_says_to_plan_and_apply_again() {
+        let mut v = serde_json::to_value(sample_applied()).unwrap();
+        v.as_object_mut().unwrap().remove("source");
+        let (_t, l) = applied_with(&v.to_string());
+        let e = l.read_applied("proj").unwrap_err();
+        assert!(matches!(e, StoreError::BadRecord { .. }), "{e}");
+        let text = e.to_string();
+        assert!(
+            text.contains("applied.json") && text.contains("source"),
+            "{text}"
+        );
+        assert!(
+            text.contains("envctl plan proj") && text.contains("envctl apply proj"),
+            "{text}"
+        );
+        // The records listed for the SSH entries are held to the same rule.
+        let (_t, state) = state();
+        std::fs::create_dir_all(state.join("proj")).unwrap();
+        set_mode(&state, 0o700);
+        set_mode(&state.join("proj"), 0o700);
+        std::fs::write(state.join("proj/applied.json"), v.to_string()).unwrap();
+        let e = applied_records(&state, uid()).unwrap_err();
+        assert!(e.to_string().contains("source"), "{e}");
+    }
+
+    #[test]
+    fn the_files_text_is_kept_exactly() {
+        let (_t, state) = state();
+        let l = open(&state, "proj", uid()).unwrap();
+        let mut record = sample_applied();
+        record.source = "# a \"comment\"\r\nname = 'proj'\n\n\ttrailing  ".into();
+        l.write_applied(&record).unwrap();
+        assert_eq!(
+            l.read_applied("proj").unwrap().unwrap().source,
+            record.source
+        );
+    }
+    #[test]
     fn a_record_of_another_schema_or_name_is_refused() {
         let mut d = sample();
         d.schema = 2;
-        let (_t, l) = applied_with(&serde_json::to_string(&d).unwrap());
+        let (_t, l) = applied_with(&serde_json::to_string(&applied_of(d)).unwrap());
         let e = l.read_applied("proj").unwrap_err();
         assert!(e.to_string().contains("schema"), "{e}");
 
         let mut d = sample();
         d.name = "other".into();
-        let (_t, l) = applied_with(&serde_json::to_string(&d).unwrap());
+        let (_t, l) = applied_with(&serde_json::to_string(&applied_of(d)).unwrap());
         let e = l.read_applied("proj").unwrap_err();
         assert!(e.to_string().contains("other"), "{e}");
     }
 
     #[test]
     fn an_unreadable_or_symlinked_record_is_refused() {
-        let (_t, l) = applied_with(&serde_json::to_string(&sample()).unwrap());
+        let (_t, l) = applied_with(&serde_json::to_string(&sample_applied()).unwrap());
         let p = l.dir.join("applied.json");
         if !crate::testutil::skip_as_root("an_unreadable_or_symlinked_record_is_refused") {
             set_mode(&p, 0o000);
@@ -389,8 +477,8 @@ mod tests {
         let (_t, state) = state();
         let l = open(&state, "proj", uid()).unwrap();
         assert_eq!(l.read_plan("proj").unwrap(), None);
-        l.save_plan(&sample()).unwrap();
-        assert_eq!(l.read_plan("proj").unwrap(), Some(sample()));
+        l.save_plan(&sample_applied()).unwrap();
+        assert_eq!(l.read_plan("proj").unwrap(), Some(sample_applied()));
         // An applied record is not a plan.
         assert_eq!(l.read_applied("proj").unwrap(), None);
 
@@ -399,8 +487,8 @@ mod tests {
         assert!(matches!(e, StoreError::BadRecord { .. }), "{e}");
         assert!(e.to_string().contains("plan.json"), "{e}");
 
-        let mut other = sample();
-        other.name = "other".into();
+        let mut other = sample_applied();
+        other.desired.name = "other".into();
         std::fs::write(l.plan_path(), serde_json::to_vec(&other).unwrap()).unwrap();
         let e = l.read_plan("proj").unwrap_err();
         assert!(e.to_string().contains("other"), "{e}");
@@ -410,14 +498,14 @@ mod tests {
     fn write_applied_is_atomic_mode_0600_and_reads_back() {
         let (_t, state) = state();
         let l = open(&state, "proj", uid()).unwrap();
-        let mut record = sample();
-        record.volumes = Some([("/home/agent/.cache".to_owned(), 1)].into());
+        let mut record = sample_applied();
+        record.desired.volumes = Some([("/home/agent/.cache".to_owned(), 1)].into());
         let path = l.write_applied(&record).unwrap();
         assert_eq!(path, state.join("proj/applied.json"));
         assert_eq!(mode_of(&path), 0o600);
         assert_eq!(l.read_applied("proj").unwrap(), Some(record));
-        l.write_applied(&sample()).unwrap();
-        assert_eq!(l.read_applied("proj").unwrap(), Some(sample()));
+        l.write_applied(&sample_applied()).unwrap();
+        assert_eq!(l.read_applied("proj").unwrap(), Some(sample_applied()));
         let names: Vec<_> = std::fs::read_dir(state.join("proj"))
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -434,7 +522,8 @@ mod tests {
         let dir = state.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         set_mode(&dir, 0o700);
-        std::fs::write(dir.join("applied.json"), serde_json::to_vec(&d).unwrap()).unwrap();
+        let record = serde_json::to_vec(&applied_of(d.clone())).unwrap();
+        std::fs::write(dir.join("applied.json"), record).unwrap();
         d
     }
 
@@ -468,7 +557,8 @@ mod tests {
         // A record that names another environment.
         let mut d = sample();
         d.name = "other".into();
-        std::fs::write(bad.join("applied.json"), serde_json::to_vec(&d).unwrap()).unwrap();
+        let record = serde_json::to_vec(&applied_of(d)).unwrap();
+        std::fs::write(bad.join("applied.json"), record).unwrap();
         let e = applied_records(&state, uid()).unwrap_err();
         assert!(e.to_string().contains("bravo"), "{e}");
 
