@@ -126,7 +126,9 @@ Shows what `apply` would do, and saves it.
      each named;
    - host folders and files `apply` will create as mount points;
    - `rw` folders whose mode `apply` will change on the host, to add
-     group write;
+     group write (`group_write` in `--json`). A folder that gains group
+     write by other means before `apply` is not a difference; one that
+     loses it is;
    - plain-HTTP rules, each with the note that downloads through it have
      no integrity protection;
    - every warning;
@@ -187,10 +189,12 @@ record keeps what was really applied, so the next `plan` shows the rest.
   It re-validates first:
   - a mount added or removed, or a resolved path that moved since
     `apply`, refuses: run `plan`;
-  - any other edit since `apply`, such as the allow-list, is a warning.
-    `up` starts what was applied, never the newer file.
+  - any other edit since `apply`, such as the allow-list, is a warning,
+    and so is an `rw` folder that lost its group write. `up` starts what
+    was applied, never the newer file.
 
-  The hidden notes and redacted copies are rewritten just before the
+  The hidden notes, the redacted copies and the workspace's own files
+  (sshd's settings, the managed instructions) are rewritten just before the
   workspace starts.
 - **`down`** stops the workspace, then the proxy. Volumes, keys and the
   record of what was applied stay. It works on an applied environment

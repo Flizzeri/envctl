@@ -191,8 +191,9 @@ Host envctl-<name>
   KexAlgorithms <from the environment's kex setting>
 ```
 
-The kex setting is part of the applied record, so changing it is a live
-change that rewrites only this entry.
+The kex setting is part of the applied record. The workspace's sshd
+enforces it too, so changing it is a restart change: the workspace is
+recreated with the new `sshd` settings, and this entry is rewritten.
 
 **`podman` is written as its full path**, resolved when the entry is
 written. The desktop app may run `ssh` with a different `PATH`.
