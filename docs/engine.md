@@ -148,6 +148,15 @@ the user's folders as project settings. The CLI runs as `claude` and loads proje
 settings from there. A mount in the environment file at that same path
 is refused by `plan`. See [The desktop session](architecture.md#the-desktop-session).
 
+**Files for the inside of the workspace.** sshd's settings, the managed
+instructions and the list of writable mounts are written to
+`<state>/<name>/workspace/` and mounted read-only, as
+[The workspace](workspace.md#files-envctl-writes-per-environment) says.
+
+**Preparing mounts.** At the workspace's first start, each volume's root is
+handed to `agent`, and `apply` gives each `rw` folder mount group write on
+the host, as [The workspace](workspace.md#getting-the-mounts-ready) says.
+
 **Starting the runner.** After the container starts, the engine layer
 starts the runner with `podman exec -d -u root envctl-<name>-ws
 /usr/local/sbin/envctl-runner`, and waits for its socket before `up`

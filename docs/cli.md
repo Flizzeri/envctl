@@ -125,6 +125,8 @@ Shows what `apply` would do, and saves it.
    - **credential locations** covered by `sensitive` mounts, at the top,
      each named;
    - host folders and files `apply` will create as mount points;
+   - `rw` folders whose mode `apply` will change on the host, to add
+     group write;
    - plain-HTTP rules, each with the note that downloads through it have
      no integrity protection;
    - every warning;
