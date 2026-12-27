@@ -118,7 +118,9 @@ Shows what `apply` would do, and saves it.
      mount point still missing on the host. Mount points are work to do,
      not state: they are never compared with the record, and the change
      goes away once `apply` has created them;
-   - **rebuild**: the image.
+   - **rebuild**: the image. Images are compared by name, so one rebuilt
+     under the same tag, as in development, is not seen. To pick it up,
+     remove the workspace container by hand, then `plan` and `apply`.
 4. **Print the plan.** It shows:
    - the changes, grouped by cost;
    - for each bind mount, the path as written and as resolved, and its
