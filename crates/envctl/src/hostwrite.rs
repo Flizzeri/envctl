@@ -5,7 +5,7 @@
 use crate::desired::KindName;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
@@ -202,9 +202,10 @@ pub fn check_own_folder(path: &Path, uid: u32) -> Result<(), HostError> {
 /// link. Returns whether the mode changed.
 pub fn add_group_write(path: &Path, uid: u32) -> Result<bool, HostError> {
     const GROUP_WRITE: u32 = 0o020;
-    let fd = open_own_folder(path, uid)?;
-    let stat = rustix::fs::fstat(&fd).map_err(|e| io("inspect", path)(e.into()))?;
-    let have = u32::from(stat.st_mode) & 0o7777;
+    // The same descriptor opened with `O_DIRECTORY|O_NOFOLLOW`, as a `File`:
+    // its metadata is `fstat`, and `mode()` is a `u32` on every system.
+    let fd = File::from(open_own_folder(path, uid)?);
+    let have = fd.metadata().map_err(io("inspect", path))?.mode() & 0o7777;
     if have & GROUP_WRITE != 0 {
         return Ok(false);
     }
