@@ -1,0 +1,77 @@
+# The workspace image: the container the agent works in. See docs/workspace.md.
+# Build from the repository root:
+#   podman build -f images/workspace/Containerfile -t localhost/envctl-workspace:dev .
+
+FROM docker.io/library/rust:1 AS build
+WORKDIR /src
+COPY . .
+# rust-toolchain.toml picks the toolchain. The musl target matches the
+# machine the image is built on (aarch64 or x86_64), so nothing is hardcoded.
+RUN set -eu; \
+    target="$(uname -m)-unknown-linux-musl"; \
+    rustup target add "$target"; \
+    cargo build --release --locked -p envctl-workspace --target "$target" \
+        --bin envctl-runner --bin envctl-run --bin envctl-mcp-gate --bin envctl-own-file; \
+    mkdir -p /out; \
+    for bin in envctl-runner envctl-run envctl-mcp-gate envctl-own-file; do \
+        strip "target/$target/release/$bin"; \
+        # Fail the build unless the binary is static: the image's own libraries
+        # must never be what a command's user can swap or depend on.
+        if readelf -lW "target/$target/release/$bin" | grep -q INTERP \
+           || readelf -dW "target/$target/release/$bin" 2>/dev/null | grep -q NEEDED; then \
+            echo "error: $bin is not statically linked" >&2; \
+            exit 1; \
+        fi; \
+        install -D "target/$target/release/$bin" "/out/$bin"; \
+    done
+
+FROM docker.io/library/ubuntu:26.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      openssh-server ca-certificates curl git procps \
+ && rm -rf /var/lib/apt/lists/* \
+ # Host keys come from a Podman secret, never from the image.
+ && rm -f /etc/ssh/ssh_host_* \
+ && install -d -o root -g root -m 0755 \
+      /run/sshd /etc/ssh/authorized_keys /etc/ssh/envctl-host-keys /etc/envctl /etc/claude-code
+
+# Users: see docs/workspace.md. Ubuntu ships a "ubuntu" user at uid 1000; remove it to
+# make room for "agent". Password field "*" (not "!") so sshd accepts claude for key
+# auth while no password can ever match. No sudo is installed.
+RUN (userdel -r ubuntu 2>/dev/null || true) \
+ && (groupdel ubuntu 2>/dev/null || true) \
+ && groupadd --gid 1000 agent \
+ && groupadd --gid 1002 envctl-run \
+ && groupadd --gid 1003 envctl-hook \
+ && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/agent --shell /bin/bash agent \
+ && useradd --uid 1001 --gid 1000 --create-home --home-dir /home/claude --shell /bin/bash \
+      --groups envctl-run claude \
+ && useradd --uid 1003 --gid 1003 --no-create-home --home-dir /nonexistent \
+      --shell /usr/sbin/nologin envctl-hook \
+ && usermod -p '*' agent \
+ && usermod -p '*' claude \
+ && usermod -p '*' envctl-hook \
+ && chown agent:agent /home/agent && chmod 0700 /home/agent \
+ && chown claude:agent /home/claude && chmod 0700 /home/claude \
+ # The volume mounted here at run time takes on this owner and mode.
+ && install -d -o claude -g agent -m 0700 /home/claude/.claude
+
+COPY --from=build --chown=root:root --chmod=0755 /out/envctl-runner /usr/local/sbin/envctl-runner
+COPY --from=build --chown=root:root --chmod=0755 /out/envctl-run /usr/local/bin/envctl-run
+COPY --from=build --chown=root:root --chmod=0755 /out/envctl-mcp-gate /usr/local/libexec/envctl-mcp-gate
+COPY --from=build --chown=root:root --chmod=0755 /out/envctl-own-file /usr/local/libexec/envctl-own-file
+COPY --chown=root:root --chmod=0755 images/workspace/envctl-sshd /usr/local/sbin/envctl-sshd
+COPY --chown=root:root --chmod=0644 images/workspace/managed-settings.json /etc/claude-code/managed-settings.json
+COPY --chown=root:root --chmod=0644 images/workspace/managed-mcp.json /etc/claude-code/managed-mcp.json
+COPY --chown=root:root --chmod=0644 images/workspace/envctl-umask.sh /etc/profile.d/envctl-umask.sh
+
+# sshd resets the umask to 022 for its sessions, and bash started by sshd reads
+# ~/.bashrc, so claude's .bashrc sets it. Its first line must come before the
+# interactive-only guard.
+RUN sed -i '1i . /etc/profile.d/envctl-umask.sh' /home/claude/.bashrc
+
+# No proxy variables here: the engine passes them. sshd's settings, the managed
+# instructions and workspace.json are mounted per environment.
+CMD ["sleep", "infinity"]

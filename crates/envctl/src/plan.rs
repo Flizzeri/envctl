@@ -3,7 +3,7 @@
 //! "`envctl plan <name>`" in `docs/cli.md`.
 
 use crate::cli::PlanArgs;
-use crate::desired::{AccessName, Applied, DMount, Desired, KindName, ToCreate};
+use crate::desired::{AccessName, Applied, DMount, Desired, GroupWrite, KindName, ToCreate};
 use crate::diff::{self, Change, Cost};
 use crate::envfile::Target;
 use crate::guard::missing_containers;
@@ -14,7 +14,7 @@ use crate::report::{ErrorItem, WarningItem, write_errors};
 use crate::run::{Checked, Context, check_target};
 use crate::sshcfg::{self, IncludeCheck};
 use crate::store;
-use envctl_config::{Engine, Name};
+use envctl_config::{Engine, FileKind, HostFs, Name};
 use serde::Serialize;
 use std::io::{self, Write};
 
@@ -47,6 +47,8 @@ pub struct PlanReport {
     pub credentials: Vec<CredentialItem>,
     pub mounts: Vec<DMount>,
     pub to_create: Vec<ToCreate>,
+    /// The host folders `apply` will make group-writable.
+    pub group_write: Vec<String>,
     pub http_rules: Vec<String>,
     pub warnings: Vec<WarningItem>,
     pub include_missing: bool,
@@ -100,6 +102,7 @@ impl PlanReport {
             credentials: vec![],
             mounts: vec![],
             to_create: vec![],
+            group_write: vec![],
             http_rules: vec![],
             warnings: vec![],
             include_missing: false,
@@ -195,7 +198,7 @@ pub(crate) fn compute(name: &Name, ctx: &Context<'_>) -> Result<Computed, Vec<Er
             "`engine = \"docker\"` is refused: phase 1 supports rootless Podman only, and Docker comes in phase 5",
         ));
     }
-    let desired = Desired::build(&checked.env, &checked.validated);
+    let mut desired = Desired::build(&checked.env, &checked.validated);
 
     let conflicts = claude_conflicts(&desired);
     if !conflicts.is_empty() {
@@ -215,11 +218,56 @@ pub(crate) fn compute(name: &Name, ctx: &Context<'_>) -> Result<Computed, Vec<Er
                 .collect());
         }
     }
+    desired.group_write = lacking_group_write(ctx.fs, &desired).map_err(|e| vec![e])?;
     Ok(Computed {
         checked,
         desired,
         redaction_warnings,
     })
+}
+
+/// Each `rw` folder mount whose resolved host folder has no group write: the
+/// folders `apply` will change. A path that is not a folder is refused here,
+/// where it can still be said before anything is approved.
+fn lacking_group_write(fs: &dyn HostFs, desired: &Desired) -> Result<Vec<GroupWrite>, ErrorItem> {
+    const GROUP_WRITE: u32 = 0o020;
+    let mut found = Vec::new();
+    for mount in &desired.workspace.mounts {
+        let DMount::Bind {
+            at,
+            access: AccessName::Rw,
+            resolved,
+            kind: KindName::Directory,
+            ..
+        } = mount
+        else {
+            continue;
+        };
+        let meta = fs
+            .symlink_metadata(std::path::Path::new(resolved))
+            .map_err(|e| {
+                ErrorItem::refused(
+                    &format!("mount at {at}"),
+                    format!("cannot read the mode of `{resolved}`: {e}; refused, because plan cannot tell whether it needs group write"),
+                )
+            })?;
+        if meta.kind != FileKind::Directory {
+            return Err(ErrorItem::refused(
+                &format!("mount at {at}"),
+                format!(
+                    "`{resolved}` is {}, not a folder, so it cannot be mounted read-write as one; refused",
+                    meta.kind
+                ),
+            ));
+        }
+        if meta.mode & GROUP_WRITE == 0 {
+            found.push(GroupWrite {
+                at: at.clone(),
+                path: resolved.clone(),
+            });
+        }
+    }
+    Ok(found)
 }
 
 impl Computed {
@@ -231,7 +279,8 @@ impl Computed {
             desired,
             redaction_warnings,
         } = self;
-        let changes = diff::changes(applied, desired);
+        let mut changes = diff::changes(applied, desired);
+        changes.extend(diff::group_write_changes(desired));
         let mut warnings: Vec<WarningItem> = checked
             .validated
             .warnings
@@ -293,6 +342,7 @@ impl Computed {
             credentials,
             mounts: desired.workspace.mounts.clone(),
             to_create: desired.to_create.clone(),
+            group_write: desired.group_write.iter().map(|g| g.path.clone()).collect(),
             http_rules,
             warnings,
             include_missing,
@@ -358,11 +408,13 @@ pub(crate) fn change_line(c: &Change) -> String {
         "allow_removed" => format!("- allow {before}"),
         "allow_reordered" => "the allow-list's order changed".into(),
         "ssh_changed" => format!("ssh entry {before} -> {after}"),
+        "ssh_kex_changed" => format!("ssh kex {before} -> {after}"),
         "mount_added" => format!("+ mount at {at}: {after}"),
         "mount_removed" => format!("- mount at {at}: {before}"),
         "mount_changed" => format!("~ mount at {at}:\n      was: {before}\n      now: {after}"),
         "mounts_reordered" => "the mounts' order changed".into(),
         "mount_point_missing" => format!("mount point to create: {at}"),
+        "group_write" => format!("group write is added to the host folder {after}, mounted at {at}"),
         "image_changed" => format!("image {before} -> {after}"),
         "file_text_changed" => "the environment file's text changed, but nothing it describes did; apply records the new text".into(),
         "container_missing" => format!("container {at} is missing: it will be created again"),
@@ -432,6 +484,13 @@ impl PlanReport {
             writeln!(out, "\nHost folders and files `apply` will create:")?;
             for t in &self.to_create {
                 writeln!(out, "  {} ({})", t.path, t.kind.word())?;
+            }
+        }
+
+        if !self.group_write.is_empty() {
+            writeln!(out, "\nHost folders that `apply` will make group-writable:")?;
+            for path in &self.group_write {
+                writeln!(out, "  {path}")?;
             }
         }
 
@@ -686,6 +745,104 @@ mod tests {
         assert!(r.out.contains(&m.home.join("code").display().to_string()));
         let v = json(&plan(&m, &["--json"]));
         assert_eq!(kinds(&v), [k("restart", "mount_changed")]);
+    }
+
+    // ---- group write on rw folders ----
+
+    fn set_mode(p: &Path, mode: u32) {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    const HOST_FOLDERS: &str = "Host folders that `apply` will make group-writable:";
+
+    #[test]
+    fn a_rw_folder_without_group_write_is_listed_and_one_with_it_is_not() {
+        let m = machine("proj.toml", GOOD);
+        let code = m.home.join("code");
+        let path = code.display().to_string();
+
+        set_mode(&code, 0o755);
+        let r = plan(&m, &[]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(r.out.contains(HOST_FOLDERS), "{}", r.out);
+        let section = r.out.split(HOST_FOLDERS).nth(1).unwrap();
+        assert!(section.trim_start().starts_with(&path), "{}", r.out);
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(v["group_write"], serde_json::json!([path]));
+        // The change: live, at the mount, after the resolved path.
+        let gw: Vec<_> = v["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["kind"] == "group_write")
+            .collect();
+        assert_eq!(gw.len(), 1, "{v}");
+        assert_eq!(gw[0]["cost"], "live");
+        assert_eq!(gw[0]["at"], "/work");
+        assert_eq!(gw[0]["after"], path.as_str());
+        // It is in the saved plan, which is what `apply` goes by.
+        let saved = serde_json::to_value(saved(&m)).unwrap();
+        assert_eq!(
+            saved["group_write"],
+            serde_json::json!([{ "at": "/work", "path": path }])
+        );
+
+        set_mode(&code, 0o775);
+        let r = plan(&m, &[]);
+        assert!(!r.out.contains(HOST_FOLDERS), "{}", r.out);
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(v["group_write"], serde_json::json!([]));
+        assert!(
+            !kinds(&v).iter().any(|(_, kind)| kind == "group_write"),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn the_group_write_change_is_live_after_an_apply_too() {
+        let m = machine("proj.toml", GOOD);
+        plan(&m, &[]);
+        apply_by_hand(&m, |_| {});
+        set_mode(&m.home.join("code"), 0o755);
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(kinds(&v), [k("live", "group_write")]);
+        assert_eq!(v["nothing_to_change"], false);
+        let r = plan(&m, &[]);
+        assert!(r.out.contains("live"), "{}", r.out);
+        assert!(r.out.contains(HOST_FOLDERS), "{}", r.out);
+    }
+
+    #[test]
+    fn a_folder_without_group_write_that_is_not_rw_or_not_a_folder_is_never_listed() {
+        let text = "envctl = 1\nname = \"proj\"\nmounts = [\n  { host = \"~/ref\", at = \"/mnt/ref\", mode = \"ro\" },\n  { host = \"~/cfg/app.conf\", at = \"/mnt/app.conf\", mode = \"rw\" },\n]\n";
+        let m = machine("proj.toml", text);
+        std::fs::create_dir_all(m.home.join("ref")).unwrap();
+        std::fs::create_dir_all(m.home.join("cfg")).unwrap();
+        std::fs::write(m.home.join("cfg/app.conf"), "x").unwrap();
+        set_mode(&m.home.join("ref"), 0o755);
+        set_mode(&m.home.join("cfg/app.conf"), 0o644);
+        let r = plan(&m, &[]);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(!r.out.contains(HOST_FOLDERS), "{}", r.out);
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(v["group_write"], serde_json::json!([]));
+        assert_eq!(kinds(&v), [k("create", "create_environment")]);
+    }
+
+    #[test]
+    fn the_resolved_path_is_the_one_listed_not_the_one_written() {
+        let m = machine("proj.toml", GOOD);
+        let real = m.home.join("real");
+        std::fs::create_dir_all(real.join("secrets")).unwrap();
+        set_mode(&real, 0o755);
+        std::fs::remove_dir_all(m.home.join("code")).unwrap();
+        std::os::unix::fs::symlink(&real, m.home.join("code")).unwrap();
+        let v = json(&plan(&m, &["--json"]));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(
+            v["group_write"],
+            serde_json::json!([real.display().to_string()])
+        );
     }
 
     #[test]

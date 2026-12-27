@@ -1,7 +1,8 @@
 # The envctl command line
 
-> **Status: implemented.** Not yet run against real containers: that needs
-> the workspace image, which doesn't exist yet.
+> **Status: implemented.** First run against real containers on rootless
+> Podman on macOS, on 2026-12-18: `plan`, `apply`, `status`, `down` and `up`,
+> an SSH login, and a command through the runner and the proxy.
 
 This document specifies the `envctl` commands of phase 1: `validate`,
 `plan`, `apply`, `up`, `down` and `status`, and where envctl keeps its
@@ -117,7 +118,9 @@ Shows what `apply` would do, and saves it.
      mount point still missing on the host. Mount points are work to do,
      not state: they are never compared with the record, and the change
      goes away once `apply` has created them;
-   - **rebuild**: the image.
+   - **rebuild**: the image. Images are compared by name, so one rebuilt
+     under the same tag, as in development, is not seen. To pick it up,
+     remove the workspace container by hand, then `plan` and `apply`.
 4. **Print the plan.** It shows:
    - the changes, grouped by cost;
    - for each bind mount, the path as written and as resolved, and its
@@ -125,6 +128,10 @@ Shows what `apply` would do, and saves it.
    - **credential locations** covered by `sensitive` mounts, at the top,
      each named;
    - host folders and files `apply` will create as mount points;
+   - `rw` folders whose mode `apply` will change on the host, to add
+     group write (`group_write` in `--json`). A folder that gains group
+     write by other means before `apply` is not a difference; one that
+     loses it is;
    - plain-HTTP rules, each with the note that downloads through it have
      no integrity protection;
    - every warning;
@@ -180,15 +187,18 @@ record keeps what was really applied, so the next `plan` shows the rest.
 ## `envctl up <name>` and `envctl down <name>`
 
 - **`up`** starts an applied environment: the proxy first, then the
-  workspace, then the runner, skipping whatever already runs. It refuses
+  workspace, then the runner, skipping whatever already runs. The runner
+  counts as running only if it answers on its socket. It refuses
   an environment that was never applied, or whose container is missing.
   It re-validates first:
   - a mount added or removed, or a resolved path that moved since
     `apply`, refuses: run `plan`;
-  - any other edit since `apply`, such as the allow-list, is a warning.
-    `up` starts what was applied, never the newer file.
+  - any other edit since `apply`, such as the allow-list, is a warning,
+    and so is an `rw` folder that lost its group write. `up` starts what
+    was applied, never the newer file.
 
-  The hidden notes and redacted copies are rewritten just before the
+  The hidden notes, the redacted copies and the workspace's own files
+  (sshd's settings, the managed instructions) are rewritten just before the
   workspace starts.
 - **`down`** stops the workspace, then the proxy. Volumes, keys and the
   record of what was applied stay. It works on an applied environment

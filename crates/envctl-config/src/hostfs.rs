@@ -43,6 +43,8 @@ pub struct Identity {
 pub struct Meta {
     pub kind: FileKind,
     pub identity: Identity,
+    /// The permission bits, with setuid, setgid and sticky (`0o7777`).
+    pub mode: u32,
 }
 
 /// Read-only access to the host filesystem. Implementations never change it.
@@ -79,6 +81,7 @@ fn meta_of(m: &std::fs::Metadata) -> Meta {
             dev: m.dev(),
             ino: m.ino(),
         },
+        mode: m.mode() & 0o7777,
     }
 }
 
@@ -205,6 +208,24 @@ mod tests {
             StdFs.symlink_metadata(&link).unwrap().kind,
             FileKind::Symlink
         );
+    }
+
+    #[test]
+    fn the_mode_is_the_permission_bits_of_the_path_itself() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tmp();
+        let dir = t.path().join("d");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1755)).unwrap();
+        assert_eq!(StdFs.symlink_metadata(&dir).unwrap().mode, 0o1755);
+        assert_eq!(StdFs.metadata(&dir).unwrap().mode, 0o1755);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(StdFs.metadata(&dir).unwrap().mode, 0o775);
+        // lstat of a link gives the link's mode, not the folder's.
+        let link = t.path().join("l");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert_ne!(StdFs.symlink_metadata(&link).unwrap().mode, 0o775);
+        assert_eq!(StdFs.metadata(&link).unwrap().mode, 0o775);
     }
 
     #[test]

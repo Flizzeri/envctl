@@ -4,6 +4,7 @@
 use crate::desired::{AccessName, DMount, Desired, KindName};
 use crate::engine::EngineError;
 use crate::names;
+use crate::workspacefiles;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -27,6 +28,8 @@ pub struct WorkspaceInputs {
     pub redacted: BTreeMap<String, PathBuf>,
     /// For each `rw` folder mount (by its `at`): the folder's `.claude`.
     pub project_claude: BTreeMap<String, ProjectClaude>,
+    /// The folder of the generated files for the inside of the workspace.
+    pub workspace_dir: Option<PathBuf>,
 }
 
 /// What goes at `<folder>/.claude`.
@@ -238,6 +241,27 @@ pub fn workspace_run(
         }
     }
 
+    // The generated files for the inside of the workspace, after the user's
+    // mounts, so that none of them can cover one.
+    let Some(files) = &inputs.workspace_dir else {
+        return Err(EngineError::MissingInput(
+            "the folder of the workspace's generated files".into(),
+        ));
+    };
+    for (file, at) in [
+        (workspacefiles::SSHD_FILE, workspacefiles::SSHD_AT),
+        (
+            workspacefiles::INSTRUCTIONS_FILE,
+            workspacefiles::INSTRUCTIONS_AT,
+        ),
+        (
+            workspacefiles::WORKSPACE_JSON_FILE,
+            workspacefiles::WORKSPACE_JSON_AT,
+        ),
+    ] {
+        a.extend(bind(&files.join(file), at, true)?);
+    }
+
     a.push("--secret".into());
     a.push(format!(
         "{},target=/etc/ssh/envctl-host-keys/ssh_host_ed25519_key,uid=0,gid=0,mode=0400",
@@ -259,11 +283,37 @@ pub fn workspace_run(
     Ok(a)
 }
 
+/// The runner binary inside the workspace image.
+const RUNNER_BIN: &str = "/usr/local/sbin/envctl-runner";
+
 pub fn exec_runner(env: &str) -> Vec<String> {
     let mut a = strings(&["exec", "-d", "-u", "root"]);
     a.push(names::workspace(env));
-    a.push("/usr/local/sbin/envctl-runner".into());
+    a.push(RUNNER_BIN.into());
     a
+}
+
+/// `podman exec -u <user> <workspace> <command>`.
+fn exec_in(env: &str, user: &str, command: &[&str]) -> Vec<String> {
+    let mut a = strings(&["exec", "-u", user]);
+    a.push(names::workspace(env));
+    a.extend(strings(command));
+    a
+}
+
+/// Who owns `at` inside the workspace: prints the numeric user id.
+pub fn volume_owner(env: &str, at: &str) -> Vec<String> {
+    exec_in(env, "root", &["stat", "-c", "%u", at])
+}
+
+/// Hand `at` to `agent`, as root. Root has `CHOWN` but not `FOWNER`.
+pub fn volume_chown(env: &str, at: &str) -> Vec<String> {
+    exec_in(env, "root", &["chown", "agent:agent", at])
+}
+
+/// Set the mode of `at` to `2775`, as `agent`, who owns it by now.
+pub fn volume_chmod(env: &str, at: &str) -> Vec<String> {
+    exec_in(env, "agent", &["chmod", "2775", at])
 }
 
 pub fn kill_hup(env: &str) -> Vec<String> {
@@ -304,11 +354,14 @@ pub fn logs_since(container: &str, since_secs: u64) -> Vec<String> {
     ]
 }
 
-/// The test that the runner's socket is there, run inside the workspace.
-pub fn runner_socket_test(env: &str) -> Vec<String> {
+/// Ask the runner whether one is listening, inside the workspace: it exits
+/// 0 when a runner accepts the connection. A socket file alone proves
+/// nothing, because it outlives a stopped container.
+pub fn runner_probe(env: &str) -> Vec<String> {
     let mut a = strings(&["exec", "-u", "root"]);
     a.push(names::workspace(env));
-    a.extend(strings(&["test", "-S", names::RUNNER_SOCKET]));
+    a.push(RUNNER_BIN.into());
+    a.push("--probe".into());
     a
 }
 
@@ -356,13 +409,7 @@ pub fn exists(kind: Kind, name: &str) -> Vec<String> {
 }
 
 pub fn inspect(kind: Kind, name: &str) -> Vec<String> {
-    vec![
-        kind.word().into(),
-        "inspect".into(),
-        "--format".into(),
-        "json".into(),
-        name.to_owned(),
-    ]
+    vec![kind.word().into(), "inspect".into(), name.to_owned()]
 }
 
 #[cfg(test)]
@@ -488,6 +535,7 @@ mod tests {
                 ProjectClaude::Empty(PathBuf::from("/st/p/empty-claude")),
             )]
             .into(),
+            workspace_dir: Some(PathBuf::from("/st/p/workspace")),
         }
     }
 
@@ -535,6 +583,12 @@ mod tests {
 
     fn tail() -> Vec<&'static str> {
         vec![
+            "--mount",
+            "type=bind,src=/st/p/workspace/sshd.conf,dst=/etc/ssh/sshd_config.d/00-envctl.conf,ro",
+            "--mount",
+            "type=bind,src=/st/p/workspace/CLAUDE.md,dst=/etc/claude-code/CLAUDE.md,ro",
+            "--mount",
+            "type=bind,src=/st/p/workspace/workspace.json,dst=/etc/envctl/workspace.json,ro",
             "--secret",
             "envctl-proj-hostkey,target=/etc/ssh/envctl-host-keys/ssh_host_ed25519_key,uid=0,gid=0,mode=0400",
             "--secret",
@@ -592,6 +646,9 @@ mod tests {
                 "type=bind,src=/st/p/redacted/2,dst=/work/.env,ro",
                 "type=bind,src=/st/p/notes/1,dst=/work/secrets,ro",
                 "type=volume,src=envctl-proj-vol-2,dst=/home/agent/.cache",
+                "type=bind,src=/st/p/workspace/sshd.conf,dst=/etc/ssh/sshd_config.d/00-envctl.conf,ro",
+                "type=bind,src=/st/p/workspace/CLAUDE.md,dst=/etc/claude-code/CLAUDE.md,ro",
+                "type=bind,src=/st/p/workspace/workspace.json,dst=/etc/envctl/workspace.json,ro",
                 "type=volume,src=envctl-proj-claude,dst=/home/claude/.claude",
             ]
         );
@@ -620,7 +677,11 @@ mod tests {
             sensitive: false,
             credentials: vec![],
         }];
-        let r = workspace_run("proj", &d, &WorkspaceInputs::default()).unwrap();
+        let only_files = WorkspaceInputs {
+            workspace_dir: inputs().workspace_dir,
+            ..WorkspaceInputs::default()
+        };
+        let r = workspace_run("proj", &d, &only_files).unwrap();
         assert!(
             r.contains(&"type=bind,src=/r,dst=/ref,ro".to_owned()),
             "{r:?}"
@@ -640,20 +701,25 @@ mod tests {
             sensitive: false,
             credentials: vec![],
         }];
-        let r = workspace_run("proj", &d, &WorkspaceInputs::default()).unwrap();
+        let only_files = WorkspaceInputs {
+            workspace_dir: inputs().workspace_dir,
+            ..WorkspaceInputs::default()
+        };
+        let r = workspace_run("proj", &d, &only_files).unwrap();
         assert!(r.contains(&"type=bind,src=/f,dst=/f".to_owned()), "{r:?}");
         assert!(!r.iter().any(|a| a.contains("/f/.claude")), "{r:?}");
     }
 
     #[test]
     fn a_missing_input_is_refused_not_guessed() {
-        for strip in 0..4 {
+        for strip in 0..5 {
             let mut i = inputs();
             match strip {
                 0 => i.volumes.clear(),
                 1 => i.hidden.clear(),
                 2 => i.redacted.clear(),
-                _ => i.project_claude.clear(),
+                3 => i.project_claude.clear(),
+                _ => i.workspace_dir = None,
             }
             let e = workspace_run("proj", &sample(), &i).unwrap_err();
             assert!(matches!(e, EngineError::MissingInput(_)), "{strip}: {e}");
@@ -706,6 +772,47 @@ mod tests {
     }
 
     #[test]
+    fn preparing_a_volume_is_a_stat_a_chown_as_root_and_a_chmod_as_agent() {
+        assert_eq!(
+            volume_owner("p", "/work/node_modules"),
+            v(&[
+                "exec",
+                "-u",
+                "root",
+                "envctl-p-ws",
+                "stat",
+                "-c",
+                "%u",
+                "/work/node_modules"
+            ])
+        );
+        assert_eq!(
+            volume_chown("p", "/work/node_modules"),
+            v(&[
+                "exec",
+                "-u",
+                "root",
+                "envctl-p-ws",
+                "chown",
+                "agent:agent",
+                "/work/node_modules"
+            ])
+        );
+        assert_eq!(
+            volume_chmod("p", "/work/node_modules"),
+            v(&[
+                "exec",
+                "-u",
+                "agent",
+                "envctl-p-ws",
+                "chmod",
+                "2775",
+                "/work/node_modules"
+            ])
+        );
+    }
+
+    #[test]
     fn every_container_envctl_made_is_listed_by_the_managed_label() {
         assert_eq!(
             ps_all(),
@@ -729,10 +836,7 @@ mod tests {
             (Kind::Container, "container"),
         ] {
             assert_eq!(exists(kind, "n"), v(&[word, "exists", "n"]));
-            assert_eq!(
-                inspect(kind, "n"),
-                v(&[word, "inspect", "--format", "json", "n"])
-            );
+            assert_eq!(inspect(kind, "n"), v(&[word, "inspect", "n"]));
         }
     }
 
@@ -757,17 +861,16 @@ mod tests {
     }
 
     #[test]
-    fn the_runner_socket_is_tested_inside_the_workspace_as_root() {
+    fn the_runner_is_probed_inside_the_workspace_as_root() {
         assert_eq!(
-            runner_socket_test("p"),
+            runner_probe("p"),
             v(&[
                 "exec",
                 "-u",
                 "root",
                 "envctl-p-ws",
-                "test",
-                "-S",
-                "/run/envctl/runner.sock"
+                "/usr/local/sbin/envctl-runner",
+                "--probe"
             ])
         );
     }

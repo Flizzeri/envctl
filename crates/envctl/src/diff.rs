@@ -2,7 +2,7 @@
 //! sorting every difference by what it costs. See "Changes and their cost"
 //! in `docs/architecture.md`.
 
-use crate::desired::{AccessName, DMount, Desired, KexName, SshEntry};
+use crate::desired::{AccessName, DMount, Desired, KexName};
 use serde::Serialize;
 
 /// What a change costs.
@@ -51,13 +51,25 @@ pub fn changes(applied: Option<&Desired>, desired: &Desired) -> Vec<Change> {
     if have_allow != want_allow && out.is_empty() {
         out.push(change(Cost::Live, "allow_reordered", None, None, None));
     }
-    if have.ssh != desired.ssh {
+    if have.ssh.alias != desired.ssh.alias {
         out.push(change(
             Cost::Live,
             "ssh_changed",
             None,
-            Some(&ssh_text(&have.ssh)),
-            Some(&ssh_text(&desired.ssh)),
+            Some(&have.ssh.alias),
+            Some(&desired.ssh.alias),
+        ));
+    }
+
+    // Restart: the kex setting, which the workspace's own sshd enforces and
+    // so has to reach it (`sshd.conf` is written before the workspace starts).
+    if have.ssh.kex != desired.ssh.kex {
+        out.push(change(
+            Cost::Restart,
+            "ssh_kex_changed",
+            None,
+            Some(kex_text(have.ssh.kex)),
+            Some(kex_text(desired.ssh.kex)),
         ));
     }
 
@@ -124,13 +136,22 @@ pub fn changes(applied: Option<&Desired>, desired: &Desired) -> Vec<Change> {
     out
 }
 
-/// An SSH entry in one line, for a change.
-fn ssh_text(ssh: &SshEntry) -> String {
-    let kex = match ssh.kex {
+/// One live change for each host folder `apply` will make group-writable.
+/// Like the mount points to create, they are work to do, so they are not
+/// compared with the record.
+pub fn group_write_changes(desired: &Desired) -> Vec<Change> {
+    desired
+        .group_write
+        .iter()
+        .map(|g| change(Cost::Live, "group_write", Some(&g.at), None, Some(&g.path)))
+        .collect()
+}
+
+fn kex_text(kex: KexName) -> &'static str {
+    match kex {
         KexName::PqOnly => "pq-only",
         KexName::PqPreferred => "pq-preferred",
-    };
-    format!("{} (kex {kex})", ssh.alias)
+    }
 }
 
 fn change(
@@ -214,6 +235,23 @@ mod tests {
             .into(),
         );
         assert!(changes(Some(&have), &sample()).is_empty());
+    }
+
+    #[test]
+    fn a_folder_to_make_group_writable_is_one_live_change_at_its_mount() {
+        assert!(group_write_changes(&sample()).is_empty());
+        let mut d = sample();
+        d.group_write = vec![GroupWrite {
+            at: "/work".into(),
+            path: "/home/a/code".into(),
+        }];
+        let cs = group_write_changes(&d);
+        assert_eq!(kinds(&cs), [(Cost::Live, "group_write")]);
+        assert_eq!(cs[0].at.as_deref(), Some("/work"));
+        assert_eq!(cs[0].after.as_deref(), Some("/home/a/code"));
+        // It is work to do, not state: the record is not compared on it.
+        assert!(changes(Some(&d), &sample()).is_empty());
+        assert!(changes(Some(&sample()), &d).is_empty());
     }
 
     #[test]
@@ -337,12 +375,21 @@ mod tests {
     }
 
     #[test]
-    fn a_different_kex_is_a_live_ssh_change() {
+    fn a_different_kex_is_a_restart_because_the_workspaces_sshd_enforces_it() {
         let mut want = sample();
         want.ssh.kex = KexName::PqPreferred;
+        let cs = changes(Some(&sample()), &want);
+        assert_eq!(kinds(&cs), [(Cost::Restart, "ssh_kex_changed")]);
+        assert_eq!(cs[0].before.as_deref(), Some("pq-only"));
+        assert_eq!(cs[0].after.as_deref(), Some("pq-preferred"));
+        // Both at once: the alias stays a live change of its own.
+        want.ssh.alias = "envctl-other".into();
         assert_eq!(
             kinds(&changes(Some(&sample()), &want)),
-            [(Cost::Live, "ssh_changed")]
+            [
+                (Cost::Live, "ssh_changed"),
+                (Cost::Restart, "ssh_kex_changed")
+            ]
         );
     }
 

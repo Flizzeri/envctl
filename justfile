@@ -26,6 +26,19 @@ test-linux:
         docker.io/library/rust:1 \
         cargo test --workspace --locked --no-fail-fast
 
+# Run clippy on Linux, as CI does, with the same container, mounts and named
+# volumes as `test-linux`. Clippy is part of the toolchain that
+# rust-toolchain.toml names, which cargo installs on first use.
+clippy-linux:
+    podman run --rm \
+        --volume "{{justfile_directory()}}:/src:ro" \
+        --volume envctl-linux-target:/target \
+        --volume envctl-linux-cargo:/usr/local/cargo/registry \
+        --env CARGO_TARGET_DIR=/target \
+        --workdir /src \
+        docker.io/library/rust:1 \
+        cargo clippy --workspace --all-targets --locked -- -D warnings
+
 # Build the egress proxy image.
 proxy-image:
     podman build --file images/egress-proxy/Containerfile --tag localhost/envctl-egress-proxy:dev .
@@ -53,3 +66,12 @@ spike-check:
     spike/check-t4.sh
     spike/check-t5.sh
     spike/check-t6.sh
+
+# Build the workspace image.
+workspace-image:
+    podman build --file images/workspace/Containerfile --tag localhost/envctl-workspace:dev .
+
+# Check, with a real container, that the workspace image holds what the spec says.
+# Needs the image: run `just workspace-image` first.
+workspace-check:
+    test/workspace/check.sh

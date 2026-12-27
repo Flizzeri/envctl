@@ -1,0 +1,46 @@
+[package]
+name = "envctl-workspace"
+version = "0.1.0"
+description = "The programs inside the envctl workspace: runner protocol, MCP gate and own-file hook"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+name = "envctl_workspace"
+path = "src/lib.rs"
+
+[[bin]]
+name = "envctl-mcp-gate"
+path = "src/bin/envctl-mcp-gate.rs"
+
+[[bin]]
+name = "envctl-runner"
+path = "src/bin/envctl-runner.rs"
+
+[[bin]]
+name = "envctl-run"
+path = "src/bin/envctl-run.rs"
+
+[[bin]]
+name = "envctl-own-file"
+path = "src/bin/envctl-own-file.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# "event" for poll (the bounded stdin read), "fs" for openat and friends
+# (own-file), "std" for the std integrations.
+# "net" for the peer's credentials and file descriptors over the socket,
+# "process" for process-group signals, waitid and the umask.
+rustix = { workspace = true, features = ["std", "event", "fs", "net", "process", "stdio"] }
+signal-hook = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

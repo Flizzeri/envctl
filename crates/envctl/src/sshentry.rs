@@ -7,7 +7,7 @@ use envctl_config::Kex;
 use std::path::Path;
 
 /// The key exchange algorithms of a setting, as the spike proved them.
-fn kex_algorithms(kex: Kex) -> &'static str {
+pub(crate) fn kex_algorithms(kex: Kex) -> &'static str {
     match kex {
         Kex::PqOnly => "mlkem768x25519-sha256,sntrup761x25519-sha512",
         Kex::PqPreferred => {

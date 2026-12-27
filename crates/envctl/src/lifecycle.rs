@@ -202,8 +202,10 @@ fn path_changes(record: &Desired, now: &Desired) -> Vec<String> {
 enum UpStep {
     StartProxy,
     WriteNotes,
+    WriteWorkspaceFiles,
     StartWorkspace,
     StartRunner,
+    PrepareVolumes,
 }
 
 impl UpStep {
@@ -211,8 +213,12 @@ impl UpStep {
         match self {
             Self::StartProxy => "start the proxy",
             Self::WriteNotes => "rewrite the hidden notes and redacted copies",
+            Self::WriteWorkspaceFiles => {
+                "rewrite sshd's settings, the managed instructions and the list of writable mounts"
+            }
             Self::StartWorkspace => "start the workspace",
             Self::StartRunner => "start the runner",
+            Self::PrepareVolumes => "hand the volumes to `agent`",
         }
     }
 }
@@ -253,6 +259,16 @@ fn start(
         )?;
     }
 
+    // `up` never changes a mode: a folder that lost group write is for
+    // `apply` to fix, and the user to see in `plan`.
+    for g in &computed.desired.group_write {
+        writeln!(
+            err,
+            "warning: the folder {} (mounted at {}) has lost group write since apply, so the agent may not be able to create files at its top. `envctl up` never changes modes: run `envctl plan {n}` and then `envctl apply {n}`",
+            g.path, g.at
+        )?;
+    }
+
     // 5. Both containers must be there and ours, before anything starts.
     let [proxy, workspace] = containers(ctx, n)?;
     for c in [&proxy, &workspace] {
@@ -274,9 +290,14 @@ fn start(
     if workspace.running == Some(false) {
         // The notes and copies are what a container starts with: rewriting
         // them for one that keeps running would change nothing.
-        steps.extend([UpStep::WriteNotes, UpStep::StartWorkspace]);
+        steps.extend([
+            UpStep::WriteNotes,
+            UpStep::WriteWorkspaceFiles,
+            UpStep::StartWorkspace,
+        ]);
     }
     steps.push(UpStep::StartRunner);
+    steps.push(UpStep::PrepareVolumes);
 
     let env_dir = dirs.state.join(n);
     let mut done = Vec::new();
@@ -336,6 +357,15 @@ fn run_up_step(
                 sources.hidden.len(),
                 sources.redacted.len()
             )))
+        }
+        UpStep::WriteWorkspaceFiles => {
+            statefiles::write_workspace_files(env_dir, record)?;
+            Ok(Some("workspace files rewritten".into()))
+        }
+        UpStep::PrepareVolumes => {
+            let handed = exec::prepare_volumes(ctx, env, record)?;
+            Ok((!handed.is_empty())
+                .then(|| format!("volumes handed to agent: {}", handed.join(", "))))
         }
         UpStep::StartWorkspace => {
             exec::podman(ctx, &commands::start(&workspace.name), RUN_LIMIT)?;

@@ -5,7 +5,7 @@
 //! and "When they are made" in `docs/redaction.md`.
 
 use crate::commands::ProjectClaude;
-use crate::desired::{AccessName, DMount, KindName};
+use crate::desired::{AccessName, DMount, Desired, KindName};
 use crate::hostwrite::{HostError, ensure_dir, write_atomic};
 use crate::redacted::{MAX_BYTES, read_capped};
 use envctl_config::{EnvVarName, HIDDEN_NOTE, redact};
@@ -35,6 +35,27 @@ pub fn write_policy(env_dir: &Path, allow: &[String]) -> Result<PathBuf, HostErr
     let path = dir.join("policy.toml");
     write_atomic(&path, policy_text(allow).as_bytes(), 0o644)?;
     Ok(path)
+}
+
+/// Write the three files for the inside of the workspace to
+/// `<env_dir>/workspace/` (files 0644, in a folder of 0755), atomically, and
+/// return the folder.
+pub fn write_workspace_files(env_dir: &Path, desired: &Desired) -> Result<PathBuf, HostError> {
+    use crate::workspacefiles::{
+        INSTRUCTIONS_FILE, SSHD_FILE, WORKSPACE_JSON_FILE, managed_instructions, sshd_config,
+        workspace_json,
+    };
+    let dir = env_dir.join("workspace");
+    ensure_dir(&dir, 0o755)?;
+    let files = [
+        (SSHD_FILE, sshd_config(desired.ssh.kex.kex())),
+        (INSTRUCTIONS_FILE, managed_instructions(desired)),
+        (WORKSPACE_JSON_FILE, workspace_json(desired)),
+    ];
+    for (name, text) in files {
+        write_atomic(&dir.join(name), text.as_bytes(), 0o644)?;
+    }
+    Ok(dir)
 }
 
 /// Where each hidden note and redacted copy is, by the mount's `at`.
@@ -467,6 +488,53 @@ mod tests {
         std::fs::write(project.join(".claude"), "x").unwrap();
         let e = project_claude(&d, &mounts).unwrap_err();
         assert!(e.to_string().contains(".claude"), "{e}");
+    }
+
+    #[test]
+    fn the_three_workspace_files_are_0644_in_a_0755_folder_and_replaced_atomically() {
+        let (_t, d) = env_dir();
+        let desired = crate::testutil::sample();
+        let dir = write_workspace_files(&d, &desired).unwrap();
+        assert_eq!(dir, d.join("workspace"));
+        assert_eq!(mode(&dir), 0o755);
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+        assert_eq!(
+            read("sshd.conf"),
+            crate::workspacefiles::sshd_config(desired.ssh.kex.kex())
+        );
+        assert_eq!(
+            read("CLAUDE.md"),
+            crate::workspacefiles::managed_instructions(&desired)
+        );
+        assert_eq!(
+            read("workspace.json"),
+            crate::workspacefiles::workspace_json(&desired)
+        );
+        for f in ["sshd.conf", "CLAUDE.md", "workspace.json"] {
+            assert_eq!(mode(&dir.join(f)), 0o644, "{f}");
+        }
+        // Rewritten with a new inode, and nothing is left beside them.
+        let first = std::fs::metadata(dir.join("sshd.conf")).unwrap().ino();
+        write_workspace_files(&d, &desired).unwrap();
+        assert_ne!(
+            std::fs::metadata(dir.join("sshd.conf")).unwrap().ino(),
+            first
+        );
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["CLAUDE.md", "sshd.conf", "workspace.json"]);
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_workspace_folder_is_refused() {
+        let (t, d) = env_dir();
+        symlink(t.path(), d.join("workspace")).unwrap();
+        let e = write_workspace_files(&d, &crate::testutil::sample()).unwrap_err();
+        assert!(e.to_string().contains("symbolic link"), "{e}");
+        assert!(!t.path().join("sshd.conf").exists());
     }
 
     #[test]

@@ -1,7 +1,8 @@
 # The engine layer
 
-> **Status: implemented.** Not yet run against real containers: that needs
-> the workspace image, which doesn't exist yet.
+> **Status: implemented.** First run against real containers on rootless
+> Podman on macOS, on 2026-12-18: `plan`, `apply`, `status`, `down` and `up`,
+> an SSH login, and a command through the runner and the proxy.
 
 The engine layer turns a plan ([The envctl command line](cli.md)) into
 containers, networks and volumes, and starts, stops and inspects them. In
@@ -54,6 +55,22 @@ only, never changed.
   allow-list, the hidden notes and the redacted copies are mounted from
   it. Sharing a folder means recreating the machine with
   `podman machine init --volume`; envctl tells the user and never does it.
+- **Ownership in shared folders means nothing.** The machine's
+  shared-folder filesystem reports every file as owned by whichever user
+  looks at it, with that user's primary group. In the same folder,
+  `agent` sees uid 1000 and `claude` sees uid 1001, and mode bits apply as
+  though each were the owner. This was seen on the first real run. It
+  means that on macOS:
+  - group write on `rw` folders and the [file hook](workspace.md#handing-files-back-to-agent)
+    change nothing;
+  - `claude` can read what only the owner may read, which `agent` can
+    already read anyway;
+  - nothing envctl keeps from `agent` sits in a shared folder. The SSH
+    keys are Podman secrets, `claude`'s home and its `.claude` volume are
+    on the machine's own disk, and project `.claude` folders are mounted
+    read-only.
+
+  On Linux, ownership works as specified.
 
 ## Names and labels
 
@@ -148,10 +165,23 @@ the user's folders as project settings. The CLI runs as `claude` and loads proje
 settings from there. A mount in the environment file at that same path
 is refused by `plan`. See [The desktop session](architecture.md#the-desktop-session).
 
+**Files for the inside of the workspace.** sshd's settings, the managed
+instructions and the list of writable mounts are written to
+`<state>/<name>/workspace/` and mounted read-only, as
+[The workspace](workspace.md#files-envctl-writes-per-environment) says.
+
+**Preparing mounts.** At the workspace's first start, each volume's root is
+handed to `agent`, and `apply` gives each `rw` folder mount group write on
+the host, as [The workspace](workspace.md#getting-the-mounts-ready) says.
+
 **Starting the runner.** After the container starts, the engine layer
-starts the runner with `podman exec -d -u root envctl-<name>-ws
-/usr/local/sbin/envctl-runner`, and waits for its socket before `up`
-reports success.
+asks whether a runner is listening, with `podman exec -u root
+envctl-<name>-ws /usr/local/sbin/envctl-runner --probe`. Only exit 0
+means yes. Otherwise it starts the runner with `podman exec -d -u root
+envctl-<name>-ws /usr/local/sbin/envctl-runner`, and probes until it gets
+exit 0 before `up` reports success. It never checks just for the socket
+file, which a stopped container keeps (see
+[The runner](workspace.md#the-program)).
 
 ## SSH
 
@@ -182,8 +212,9 @@ Host envctl-<name>
   KexAlgorithms <from the environment's kex setting>
 ```
 
-The kex setting is part of the applied record, so changing it is a live
-change that rewrites only this entry.
+The kex setting is part of the applied record. The workspace's sshd
+enforces it too, so changing it is a restart change: the workspace is
+recreated with the new `sshd` settings, and this entry is rewritten.
 
 **`podman` is written as its full path**, resolved when the entry is
 written. The desktop app may run `ssh` with a different `PATH`.

@@ -21,6 +21,10 @@ pub struct Desired {
     pub workspace: Workspace,
     /// Host mount points `apply` will create, in mount order.
     pub to_create: Vec<ToCreate>,
+    /// `rw` folder mounts whose host folder lacks group write, which `apply`
+    /// adds. Like `to_create`, it is work to do, not state to compare.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_write: Vec<GroupWrite>,
     pub ssh: SshEntry,
     /// The number of each `volume` mount's volume, by its `at`: every one
     /// ever given, including those whose `at` is gone and whose volume is
@@ -141,6 +145,16 @@ impl KindName {
 pub enum AccessName {
     Ro,
     Rw,
+}
+
+/// A host folder that gets group write: the `rw` folder mount it is under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupWrite {
+    /// Where the mount appears in the container.
+    pub at: String,
+    /// The mount's resolved host path.
+    pub path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,6 +307,7 @@ impl Desired {
                 mounts,
             },
             to_create,
+            group_write: Vec::new(),
             ssh: SshEntry {
                 alias: format!("envctl-{}", env.name.as_str()),
                 kex: match env.ssh.kex {

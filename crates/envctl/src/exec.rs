@@ -3,6 +3,7 @@
 //! report of a run that stopped half way.
 
 use crate::commands;
+use crate::desired::{DMount, Desired};
 use crate::engine::{ASK_LIMIT, Output, RunError};
 use crate::hostwrite::HostError;
 use crate::names;
@@ -100,16 +101,18 @@ pub fn podman(ctx: &Context<'_>, args: &[String], limit: Duration) -> Result<Out
     run_program(ctx, "podman", args, limit)
 }
 
-/// Whether the runner's socket is there, inside the workspace.
+/// Whether a runner is listening, inside the workspace: only when the probe
+/// exits 0. Exit 1 (none listens), exit 2 (cannot tell), any other exit and
+/// a podman that cannot run are all "not ready".
 pub fn runner_ready(ctx: &Context<'_>, env: &str) -> bool {
-    let test = commands::runner_socket_test(env);
-    let refs: Vec<&str> = test.iter().map(String::as_str).collect();
+    let probe = commands::runner_probe(env);
+    let refs: Vec<&str> = probe.iter().map(String::as_str).collect();
     ctx.runner
         .run("podman", &refs, ASK_LIMIT)
         .is_ok_and(|o| o.success)
 }
 
-/// Start the runner in the workspace, and wait for its socket.
+/// Start the runner in the workspace, and probe until it answers.
 pub fn start_runner(ctx: &Context<'_>, env: &str) -> Result<(), StepError> {
     podman(ctx, &commands::exec_runner(env), RUN_LIMIT)?;
     let clock = ctx.clock;
@@ -120,12 +123,9 @@ pub fn start_runner(ctx: &Context<'_>, env: &str) -> Result<(), StepError> {
         }
         if clock.now() >= deadline {
             return Err(StepError {
-                command: Some(format!(
-                    "podman {}",
-                    commands::runner_socket_test(env).join(" ")
-                )),
+                command: Some(format!("podman {}", commands::runner_probe(env).join(" "))),
                 reason: format!(
-                    "the runner's socket `{}` did not appear within {} seconds of starting it",
+                    "the runner did not answer on its socket `{}` within {} seconds of starting it",
                     names::RUNNER_SOCKET,
                     RUNNER_WAIT.as_secs()
                 ),
@@ -133,6 +133,40 @@ pub fn start_runner(ctx: &Context<'_>, env: &str) -> Result<(), StepError> {
         }
         clock.sleep(POLL);
     }
+}
+
+/// Hand each volume mount to `agent`, once: while its root is still owned by
+/// root. Returns the `at` of each volume handed over. See "Getting the mounts
+/// ready" in `docs/workspace.md`.
+pub fn prepare_volumes(
+    ctx: &Context<'_>,
+    env: &str,
+    desired: &Desired,
+) -> Result<Vec<String>, StepError> {
+    let mut handed = Vec::new();
+    for mount in &desired.workspace.mounts {
+        let DMount::Volume { at } = mount else {
+            continue;
+        };
+        let ask = commands::volume_owner(env, at);
+        let said = podman(ctx, &ask, RUN_LIMIT)?;
+        let said = String::from_utf8_lossy(&said.stdout);
+        let owner: u32 = said.trim().parse().map_err(|_| StepError {
+            command: Some(format!("podman {}", shown(&ask))),
+            reason: format!(
+                "it printed `{}`, not a user id; refused, because envctl does not guess who owns `{at}`",
+                said.trim()
+            ),
+        })?;
+        // Anything but root's was handed over before, or is not envctl's to touch.
+        if owner != 0 {
+            continue;
+        }
+        podman(ctx, &commands::volume_chown(env, at), RUN_LIMIT)?;
+        podman(ctx, &commands::volume_chmod(env, at), RUN_LIMIT)?;
+        handed.push(at.clone());
+    }
+    Ok(handed)
 }
 
 /// What a run did, what failed and what was left.

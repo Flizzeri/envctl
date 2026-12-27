@@ -15,5 +15,9 @@ Thumbs.db
 .envrc
 .direnv
 
+# Rust programs live here. Many global ignore files list `bin/`, which would
+# leave them out of a commit without a word.
+!crates/*/src/bin/
+
 # Phase 0 spike state (keys, known_hosts)
 spike/.state/
